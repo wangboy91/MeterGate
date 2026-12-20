@@ -1,0 +1,119 @@
+{
+  "Apps": {
+    "demo": {
+      "KeyEnv": "MG_CALL",
+      "FinanceEnv": "MG_FINANCE",
+      "Daily": 1000000,
+      "UserDaily": 500000,
+      "Limit": 4,
+      "UserLimit": 2,
+      "Features": {
+        "explain": {
+          "Price": 3,
+          "PerK": 0,
+          "Order": false,
+          "Daily": 500000,
+          "Limit": 2,
+          "Lane": "free",
+          "Routes": {
+            "assistant": [
+              "gateway"
+            ]
+          }
+        },
+        "practice": {
+          "Price": 10,
+          "PerK": 0,
+          "Order": false,
+          "Daily": 500000,
+          "Limit": 2,
+          "Lane": "free",
+          "Routes": {
+            "assistant": [
+              "gateway"
+            ]
+          }
+        },
+        "speech": {
+          "Price": 6,
+          "PerK": 0,
+          "Order": false,
+          "Daily": 500000,
+          "Limit": 2,
+          "Lane": "free",
+          "Routes": {
+            "voice": [
+              "tts"
+            ]
+          }
+        },
+        "feedback": {
+          "Required": ["transcriptions","chat"],
+          "Price": 8,
+          "PerK": 0,
+          "Order": true,
+          "Daily": 500000,
+          "Limit": 2,
+          "Lane": "free",
+          "Routes": {
+            "assistant": [
+              "gateway"
+            ],
+            "listen": [
+              "stt"
+            ]
+          }
+        },
+        "meter": {
+          "Price": 20,
+          "PerK": 5,
+          "Order": false,
+          "Daily": 500000,
+          "Limit": 2,
+          "Lane": "free",
+          "Routes": {
+            "assistant": [
+              "gateway"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "Providers": {
+    "gateway": {
+      "URL": "https://ai-gateway.vercel.sh/v1/chat/completions",
+      "KeyEnv": "MG_UPSTREAM",
+      "Model": "REPLACE_WITH_ALLOWED_MODEL",
+      "Lane": "free",
+      "Kind": "chat",
+      "Cap": 10000,
+      "Input": 0,
+      "Output": 0
+    },
+    "tts": {
+      "URL": "https://audio.example.invalid/v1/audio/speech",
+      "KeyEnv": "MG_AUDIO",
+      "Model": "REPLACE_WITH_ALLOWED_MODEL",
+      "Lane": "free",
+      "Kind": "speech",
+      "Cap": 10000,
+      "Input": 0,
+      "Output": 0,
+      "Voices": {
+        "narrator": "example"
+      }
+    },
+    "stt": {
+      "URL": "https://audio.example.invalid/v1/audio/transcriptions",
+      "KeyEnv": "MG_AUDIO",
+      "Model": "REPLACE_WITH_ALLOWED_MODEL",
+      "Lane": "free",
+      "Kind": "transcriptions",
+      "Cap": 10000,
+      "Input": 0,
+      "Output": 0,
+      "Voices": {}
+    }
+  }
+}
