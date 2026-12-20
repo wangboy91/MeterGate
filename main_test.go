@@ -37,6 +37,9 @@ func TestFlow(t *testing.T) {
 	ddl, e = os.ReadFile("db/002.sql")
 	check(e)
 	exec(string(ddl))
+	ddl, e = os.ReadFile("db/003.sql")
+	check(e)
+	exec(string(ddl))
 	mock := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer test" {
 			t.Error("upstream key")

@@ -78,7 +78,7 @@ func redactLog(v any) any {
 		out := map[string]any{}
 		for k, v := range value {
 			l := strings.ToLower(k)
-			if l == "audio" || l == "wav_base64" || strings.Contains(l, "key") || strings.Contains(l, "password") || strings.Contains(l, "secret") || strings.Contains(l, "authorization") || strings.Contains(l, "token") && l != "prompt_tokens" && l != "completion_tokens" && l != "total_tokens" {
+			if l == "audio" || l == "wav_base64" || strings.HasSuffix(l, "url") || strings.Contains(l, "key") || strings.Contains(l, "password") || strings.Contains(l, "secret") || strings.Contains(l, "authorization") || strings.Contains(l, "token") && l != "prompt_tokens" && l != "completion_tokens" && l != "total_tokens" {
 				out[k] = "[redacted]"
 			} else {
 				out[k] = redactLog(v)
@@ -126,7 +126,7 @@ func preview(v any) string {
 }
 func (r *request) captureLog(alias string, response any, final bool) {
 	p := r.policy(alias)
-	if p.Mode == "off" {
+	if !final && p.Mode == "off" {
 		return
 	}
 	defer func() {
@@ -137,11 +137,17 @@ func (r *request) captureLog(alias string, response any, final bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	if final {
+		var mode string
+		e := r.pool.QueryRow(ctx, "select mode from request_logs where app=$1 and id=$2 and expires>now()", r.app, r.id).Scan(&mode)
+		if e == pgx.ErrNoRows {
+			return
+		}
+		check(e)
 		var result any
-		if p.Mode == "content" && response != nil {
+		if mode == "content" && response != nil {
 			result = preview(response)
 		}
-		_, e := r.pool.Exec(ctx, "update request_logs set response_body=$3 where app=$1 and id=$2 and expires>now()", r.app, r.id, result)
+		_, e = r.pool.Exec(ctx, "update request_logs set response_body=$3 where app=$1 and id=$2 and expires>now()", r.app, r.id, result)
 		check(e)
 		return
 	}

@@ -15,13 +15,14 @@ const available = `-- name: Available :many
 SELECT g.source, (g.amount-coalesce(sum(a.qty) FILTER (WHERE o.state IN ('held','sent','review','paid')),0))::bigint AS available
 FROM grants g LEFT JOIN allocations a USING(app,source)
 LEFT JOIN operations o ON a.app=o.app AND a.id=o.id
-WHERE g.app=$1 AND g.member=$2 AND NOT g.reversed AND (g.expires IS NULL OR g.expires>now())
+WHERE g.app=$1 AND g.member=$2 AND g.currency=$3 AND NOT g.reversed AND (g.expires IS NULL OR g.expires>now())
 GROUP BY g.app,g.source ORDER BY g.expires NULLS LAST,g.source
 `
 
 type AvailableParams struct {
-	App    string `json:"app"`
-	Member string `json:"member"`
+	App      string `json:"app"`
+	Member   string `json:"member"`
+	Currency string `json:"currency"`
 }
 
 type AvailableRow struct {
@@ -30,7 +31,7 @@ type AvailableRow struct {
 }
 
 func (q *Queries) Available(ctx context.Context, arg AvailableParams) ([]AvailableRow, error) {
-	rows, err := q.db.Query(ctx, available, arg.App, arg.Member)
+	rows, err := q.db.Query(ctx, available, arg.App, arg.Member, arg.Currency)
 	if err != nil {
 		return nil, err
 	}
@@ -50,25 +51,32 @@ func (q *Queries) Available(ctx context.Context, arg AvailableParams) ([]Availab
 }
 
 const history = `-- name: History :many
-SELECT seq,id,event,points,created FROM events WHERE app=$1 AND member=$2 AND seq<$3 ORDER BY seq DESC LIMIT 100
+SELECT seq,id,event,points,created,currency FROM events WHERE app=$1 AND member=$2 AND currency=$3 AND seq<$4 ORDER BY seq DESC LIMIT 100
 `
 
 type HistoryParams struct {
-	App    string `json:"app"`
-	Member string `json:"member"`
-	Seq    int64  `json:"seq"`
+	App      string `json:"app"`
+	Member   string `json:"member"`
+	Currency string `json:"currency"`
+	Seq      int64  `json:"seq"`
 }
 
 type HistoryRow struct {
-	Seq     int64              `json:"seq"`
-	ID      string             `json:"id"`
-	Event   string             `json:"event"`
-	Points  int64              `json:"points"`
-	Created pgtype.Timestamptz `json:"created"`
+	Seq      int64              `json:"seq"`
+	ID       string             `json:"id"`
+	Event    string             `json:"event"`
+	Points   int64              `json:"points"`
+	Created  pgtype.Timestamptz `json:"created"`
+	Currency string             `json:"currency"`
 }
 
 func (q *Queries) History(ctx context.Context, arg HistoryParams) ([]HistoryRow, error) {
-	rows, err := q.db.Query(ctx, history, arg.App, arg.Member, arg.Seq)
+	rows, err := q.db.Query(ctx, history,
+		arg.App,
+		arg.Member,
+		arg.Currency,
+		arg.Seq,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -82,6 +90,7 @@ func (q *Queries) History(ctx context.Context, arg HistoryParams) ([]HistoryRow,
 			&i.Event,
 			&i.Points,
 			&i.Created,
+			&i.Currency,
 		); err != nil {
 			return nil, err
 		}

@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,18 +17,19 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"metergate/db"
 )
 
 type Feature struct {
-	Price, PerK, Daily int64
-	Required           []string
-	Name               string
-	Disabled           bool
-	Limit              int
-	Order              bool
-	Lane               string
-	Routes             map[string][]string
+	Price, PerK, Daily  int64
+	Required            []string
+	Currency, DebitMode string
+	Rates               []Rate
+	Name                string
+	Disabled            bool
+	Limit               int
+	Order               bool
+	Lane                string
+	Routes              map[string][]string
 }
 type App struct {
 	KeyEnv, FinanceEnv string
@@ -42,14 +42,23 @@ type App struct {
 	Keys               map[string]AccessKey
 	LogPolicy          LogPolicy
 	LogRules           []LogRule
+	PointTypes         map[string]PointType
+	AssetHosts         []string
+	NativeSuppliers    []string
 }
 type Provider struct {
-	URL, KeyEnv, Model, Lane, Kind string
-	Cap, Input, Output             int64
-	Voices                         map[string]string
-	Name, Supplier, Protocol, Path string
-	Disabled                       bool
-	secret                         string
+	URL, KeyEnv, Model, Lane, Kind       string
+	Cap, Input, Output                   int64
+	Voices                               map[string]string
+	Name, Supplier, Protocol, Path       string
+	Disabled                             bool
+	QueryPath, ResourceID                string
+	CostUnit                             string
+	Sizes, Resolutions, Aspects, Formats []string
+	Durations                            []int64
+	MaxCount                             int64
+	ReferenceImages, AudioControl        bool
+	secret                               string
 }
 type Config struct {
 	Apps      map[string]App
@@ -76,6 +85,7 @@ type identity struct {
 	finance           bool
 	keyID             string
 	features, aliases []string
+	native            bool
 }
 type request struct {
 	*Server
@@ -86,6 +96,7 @@ type request struct {
 	c                      *gin.Context
 	app, user, id, feature string
 	body                   map[string]any
+	nativeBody             map[string]any
 }
 type problem struct {
 	code int
@@ -137,7 +148,9 @@ func (s *Server) router() *gin.Engine {
 						log.Printf("request failed: %T", err)
 						p = problem{503, "unavailable"}
 					}
-					c.JSON(p.code, gin.H{"error": p.msg})
+					if !c.Writer.Written() {
+						c.JSON(p.code, gin.H{"error": p.msg})
+					}
 				}
 			}()
 			auth, ok := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer ")
@@ -165,10 +178,19 @@ func (s *Server) router() *gin.Engine {
 	}
 	g.POST("/v1/orders", handle(false, (*request).startOrder))
 	g.POST("/v1/orders/finish", handle(false, (*request).finishOrder))
+	g.POST("/v1/orders/budget", handle(false, (*request).increaseOrder))
+	g.POST("/v1/orders/items", handle(false, (*request).businessItem))
+	g.POST("/v1/settlements", handle(true, (*request).settlements))
+	g.GET("/v1/orders/:id", handle(false, (*request).orderDetail))
 	g.POST("/v1/chat/completions", handle(false, (*request).call))
 	g.POST("/v1/assets", handle(false, (*request).upload))
 	g.GET("/v1/assets/:id", handle(false, (*request).download))
 	g.GET("/v1/tasks/:id", handle(false, (*request).task))
+	g.POST("/native/:supplier/*provider_path", handle(false, (*request).nativeCall))
+	g.GET("/native/:supplier/*provider_path", handle(false, (*request).nativeQuery))
+	g.POST("/v1/images/generations", handle(false, (*request).generateMedia))
+	g.POST("/v1/videos/generations", handle(false, (*request).generateMedia))
+	g.POST("/v1/tasks/:id/cancel", handle(false, (*request).cancelMedia))
 	for _, path := range []string{"speech", "transcriptions"} {
 		g.POST("/v1/audio/"+path, handle(false, (*request).audio))
 	}
@@ -195,31 +217,6 @@ func (r *request) atomic(fn func(*unit)) {
 }
 func (u *unit) exec(q string, a ...any)        { _, e := u.Exec(u.ctx, q, a...); check(e) }
 func (u *unit) row(q string, a ...any) pgx.Row { return u.QueryRow(u.ctx, q, a...) }
-func (u *unit) lots() []db.AvailableRow {
-	rows, e := db.New(u.Tx).Available(u.ctx, db.AvailableParams{App: u.app, Member: u.user})
-	check(e)
-	return rows
-}
-func (r *request) balance() any {
-	var out gin.H
-	r.atomic(func(u *unit) {
-		lots := u.lots()
-		var n int64
-		for _, l := range lots {
-			n += l.Available
-		}
-		before := int64(1<<63 - 1)
-		if b := r.c.Query("before"); b != "" {
-			var err error
-			before, err = strconv.ParseInt(b, 10, 64)
-			require(err == nil, 400, "invalid_cursor")
-		}
-		rows, e := db.New(u.Tx).History(u.ctx, db.HistoryParams{App: u.app, Member: u.user, Seq: before})
-		check(e)
-		out = gin.H{"balance": n, "lots": lots, "events": rows}
-	})
-	return out
-}
 func main() {
 	defer func() {
 		if err := recover(); err != nil {
@@ -251,12 +248,13 @@ func main() {
 	check(e)
 	go cleanup()
 	go s.cleanupLogs()
+	go s.mediaWorker()
 	listen := os.Getenv("MG_LISTEN")
 	if listen == "" {
 		listen = "127.0.0.1:8080"
 	}
-	h := http.Server{Addr: listen, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 220 * time.Second, IdleTimeout: 60 * time.Second}
+	h := http.Server{Addr: listen, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 330 * time.Second, IdleTimeout: 60 * time.Second}
 	log.Fatal(h.ListenAndServe())
 }
 
-const recoverSQL = "update operations set state='review' where state='sent'"
+const recoverSQL = `update operations set state='review' where state='sent' and not exists(select 1 from media_jobs j where j.app=operations.app and j.id=operations.id and j.state in ('running','queued','cancel_requested')); update media_jobs set state='review' where state='submitting'`

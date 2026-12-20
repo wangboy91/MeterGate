@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -77,6 +78,9 @@ func seconds(b []byte) int64 {
 	return int64(len(b)-44+31999) / 32000
 }
 func (r *request) upload() any {
+	if r.body["url"] != nil {
+		return r.registerAsset()
+	}
 	b, e := base64.StdEncoding.DecodeString(str(r.body["wav_base64"]))
 	require(e == nil && seconds(b) > 0, 400, "pcm16_mono_16khz_required")
 	id := fmt.Sprintf("%x", sha256.Sum256(b))
@@ -94,7 +98,10 @@ func (r *request) audio() any {
 	} else {
 		input := str(r.body["input"])
 		require(input != "" && utf8.RuneCountInString(input) <= 2000, 400, "invalid_input")
-		require(r.body["response_format"] == nil || r.body["response_format"] == "mp3", 400, "mp3_only")
+		if r.body["response_format"] == nil {
+			r.body["response_format"] = "mp3"
+		}
+		require(has([]string{"auto", "mp3", "wav", "pcm"}, str(r.body["response_format"])), 400, "invalid_audio_format")
 	}
 	select {
 	case r.media <- struct{}{}:
@@ -110,13 +117,20 @@ func (r *request) audio() any {
 	return r.dispatch(f, str(r.body["model"]), str(r.body["order_id"]), kind, true)
 }
 func (r *request) sendAudio(p Provider) result {
+	if p.Protocol == "volc-speech" || p.Protocol == "ali-speech" {
+		return r.sendVendorSpeech(p)
+	}
 	var buf bytes.Buffer
 	ct := "application/json"
 	var units int64
+	format := str(r.body["response_format"])
+	if format == "" || format == "auto" {
+		format = "mp3"
+	}
 	if p.Kind == "speech" {
 		input := str(r.body["input"])
 		units = int64(utf8.RuneCountInString(input))
-		buf.Write(encoded(gin.H{"model": p.Model, "voice": p.Voices[str(r.body["voice"])], "input": input, "response_format": "mp3"}))
+		buf.Write(encoded(gin.H{"model": p.Model, "voice": p.Voices[str(r.body["voice"])], "input": input, "response_format": format}))
 	} else {
 		b := r.body["audio"].([]byte)
 		units = seconds(b)
@@ -147,7 +161,7 @@ func (r *request) sendAudio(p Provider) result {
 		return res
 	}
 	if p.Kind == "speech" {
-		if !strings.HasPrefix(resp.Header.Get("Content-Type"), "audio/mpeg") {
+		if !strings.HasPrefix(resp.Header.Get("Content-Type"), "audio/") && resp.Header.Get("Content-Type") != "application/octet-stream" {
 			return res
 		}
 	} else {
@@ -166,32 +180,73 @@ func (r *request) sendAudio(p Provider) result {
 	}
 	res.known = true
 	res.input = units
+	res.spec = format
 	return res
 }
+
 func (r *request) task() any {
 	id := r.c.Param("id")
-	var state, kind string
+	validID(id)
+	var state, kind, jobState, feature, alias string
+	var raw, meta []byte
 	r.atomic(func(u *unit) {
-		e := u.row("select state,modality from operations where app=$1 and member=$2 and id=$3 and modality in ('speech','transcriptions')", r.app, r.user, id).Scan(&state, &kind)
+		e := u.row("select o.state,j.kind,j.state,j.feature,j.alias,coalesce(j.result,'{}'::jsonb),j.body from media_jobs j join operations o using(app,id) where j.app=$1 and j.member=$2 and j.id=$3", r.app, r.user, id).Scan(&state, &kind, &jobState, &feature, &alias, &raw, &meta)
+		if e == pgx.ErrNoRows {
+			// Legacy audio tasks are still queryable after migration.
+			e = u.row("select state,modality,feature,alias from operations where app=$1 and member=$2 and id=$3 and modality in ('speech','transcriptions')", r.app, r.user, id).Scan(&state, &kind, &feature, &alias)
+			jobState = state
+			raw = []byte("{}")
+			meta = []byte("{}")
+		}
 		require(e == nil, 404, "missing_task")
 	})
-	out := gin.H{"state": state, "task_id": id}
-	if state == "done" || state == "paid" {
-		b := recent(r.file(id, "result"))
-		require(len(b) > 0, 410, "expired")
+	require((len(r.caller.features) == 0 || has(r.caller.features, feature)) && (len(r.caller.aliases) == 0 || has(r.caller.aliases, alias)), 403, "task_denied")
+	var out gin.H
+	check(json.Unmarshal(raw, &out))
+	out["state"] = state
+	out["status"] = jobState
+	out["task_id"] = id
+	out["kind"] = kind
+	var body map[string]any
+	check(json.Unmarshal(meta, &body))
+	ready := state == "done" || state == "paid" || jobState == "billing_review"
+	if ready && (kind == "speech" || kind == "transcriptions") && out["assets"] == nil {
+		data := recent(r.file(id, "result"))
+		require(len(data) > 0, 410, "expired")
 		if kind == "transcriptions" {
+			out["text"] = string(data)
 			require(r.c.FullPath() != "/v1/assets/:id", 404, "not_audio")
-			out["text"] = string(b)
 			return out
 		}
 		if r.c.FullPath() == "/v1/assets/:id" {
-			r.c.Data(200, "audio/mpeg", b)
+			format := str(body["response_format"])
+			mime := "audio/mpeg"
+			if format == "wav" {
+				mime = "audio/wav"
+			} else if format == "pcm" {
+				mime = "application/octet-stream"
+			}
+			r.c.Data(200, mime, data)
 			return nil
 		}
 		out["asset_id"] = id
-	} else {
-		require(r.c.FullPath() != "/v1/assets/:id", 404, "not_ready")
+	} else if r.c.FullPath() == "/v1/assets/:id" {
+		panic(problem{404, "not_ready"})
 	}
 	return out
 }
-func (r *request) download() any { return r.task() }
+func (r *request) download() any {
+	id := r.c.Param("id")
+	validID(id)
+	var link string
+	e := r.pool.QueryRow(r.c.Request.Context(), "select url from media_assets where app=$1 and member=$2 and id=$3 and expires>now()", r.app, r.user, id).Scan(&link)
+	if e == nil {
+		require(resultURL(link), 404, "asset_missing")
+		r.c.Redirect(302, link)
+		return nil
+	}
+	if e != pgx.ErrNoRows {
+		check(e)
+	}
+	return r.task()
+}

@@ -22,13 +22,17 @@ type appInput struct {
 	Limit, UserLimit int
 	Disabled         bool
 	Grants           []string
+	AssetHosts       []string
+	NativeSuppliers  []string
 }
 type featureInput struct {
-	Name, Lane         string
-	Price, PerK, Daily int64
-	Limit              int
-	Order, Disabled    bool
-	Required           []string
+	Name, Lane          string
+	Currency, DebitMode string
+	Rates               []Rate
+	Price, PerK, Daily  int64
+	Limit               int
+	Order, Disabled     bool
+	Required            []string
 }
 type routeInput struct {
 	Alias  string
@@ -38,6 +42,7 @@ type routeInput struct {
 type keyInput struct {
 	Name              string
 	Finance, Disabled bool
+	Native            bool
 	Features, Aliases []string
 }
 
@@ -58,8 +63,9 @@ func (s *Server) configurationView(c *gin.Context) {
 		}
 		features := gin.H{}
 		for code, f := range raw.Features {
+			f = normalizeFeature(f)
 			view := gin.H{"Name": f.Name, "Price": f.Price, "PerK": f.PerK, "Order": f.Order, "Required": f.Required, "Disabled": f.Disabled, "Limit": f.Limit, "Lane": f.Lane,
-				"Routes": f.Routes, "Effective": rt.apps[id].Features[code].Routes}
+				"Currency": f.Currency, "DebitMode": f.DebitMode, "Rates": f.Rates, "Routes": f.Routes, "Effective": rt.apps[id].Features[code].Routes}
 			if a.Role == "platform" {
 				view["Daily"] = f.Daily
 			}
@@ -67,7 +73,7 @@ func (s *Server) configurationView(c *gin.Context) {
 		}
 		keys := gin.H{}
 		for key, k := range raw.Keys {
-			keys[key] = gin.H{"Name": k.Name, "Finance": k.Finance, "Disabled": k.Disabled, "Features": k.Features, "Aliases": k.Aliases}
+			keys[key] = gin.H{"Name": k.Name, "Finance": k.Finance, "Disabled": k.Disabled, "Features": k.Features, "Aliases": k.Aliases, "Native": k.Native}
 		}
 		if raw.KeyEnv != "" {
 			keys["legacy-call"] = gin.H{"Name": "初始调用 Key", "Finance": false, "Legacy": true}
@@ -75,10 +81,11 @@ func (s *Server) configurationView(c *gin.Context) {
 		if raw.FinanceEnv != "" {
 			keys["legacy-finance"] = gin.H{"Name": "初始财务 Key", "Finance": true, "Legacy": true}
 		}
-		view := gin.H{"Name": raw.Name, "Disabled": raw.Disabled, "Grants": raw.Grants, "Features": features, "Keys": keys, "LogPolicy": normalizedPolicy(raw.LogPolicy), "LogRules": raw.LogRules, "Limit": raw.Limit, "UserLimit": raw.UserLimit}
+		view := gin.H{"Name": raw.Name, "Disabled": raw.Disabled, "Grants": raw.Grants, "Features": features, "Keys": keys, "NativeSuppliers": raw.NativeSuppliers, "PointTypes": pointTypes(raw), "LogPolicy": normalizedPolicy(raw.LogPolicy), "LogRules": raw.LogRules, "Limit": raw.Limit, "UserLimit": raw.UserLimit}
 		if a.Role == "platform" {
 			view["Daily"] = raw.Daily
 			view["UserDaily"] = raw.UserDaily
+			view["AssetHosts"] = raw.AssetHosts
 		}
 		apps[id] = view
 		for _, alias := range raw.Grants {
@@ -105,10 +112,27 @@ func (s *Server) configurationView(c *gin.Context) {
 		if a.Role == "platform" {
 			view["Disabled"] = p.Disabled
 			view["Path"] = p.Path
+			view["QueryPath"] = p.QueryPath
+			view["ResourceID"] = p.ResourceID
+			view["CostUnit"] = p.CostUnit
+			if p.CostUnit == "" {
+				view["CostUnit"] = "units"
+			}
+			view["Sizes"] = p.Sizes
+			view["Resolutions"] = p.Resolutions
+			view["Aspects"] = p.Aspects
+			view["Formats"] = p.Formats
+			view["Durations"] = p.Durations
+			view["MaxCount"] = p.MaxCount
+			view["ReferenceImages"] = p.ReferenceImages
+			view["AudioControl"] = p.AudioControl
 			view["Input"] = p.Input
 			view["Output"] = p.Output
 			view["Cap"] = p.Cap
 			view["Voices"] = p.Voices
+		}
+		if a.Role != "platform" && has(rt.document.Apps[a.App].NativeSuppliers, p.Supplier) {
+			view["NativePath"] = p.Path
 		}
 		models[id] = view
 	}
@@ -194,6 +218,8 @@ func (s *Server) platformSave(c *gin.Context) {
 			old.Name = v.Name
 			old.Disabled = v.Disabled
 			old.Grants = v.Grants
+			old.AssetHosts = v.AssetHosts
+			old.NativeSuppliers = v.NativeSuppliers
 			old.Daily = v.Daily
 			old.UserDaily = v.UserDaily
 			old.Limit = v.Limit
@@ -253,6 +279,13 @@ func (s *Server) featureSave(c *gin.Context) {
 		f.Order = v.Order
 		f.Disabled = v.Disabled
 		f.Required = v.Required
+		if v.Currency != "" {
+			f.Currency = v.Currency
+		}
+		if v.DebitMode != "" {
+			f.DebitMode = v.DebitMode
+		}
+		f.Rates = v.Rates
 		require(f.Limit <= ap.Limit, 400, "feature_limit_exceeds_app")
 		ap.Features[code] = f
 		doc.Apps[app] = ap
@@ -318,7 +351,7 @@ func (s *Server) createAppKey(c *gin.Context) {
 		if ap.Keys == nil {
 			ap.Keys = map[string]AccessKey{}
 		}
-		ap.Keys[id] = AccessKey{Name: v.Name, Hash: digestToken(token), Finance: v.Finance, Disabled: v.Disabled, Features: v.Features, Aliases: v.Aliases}
+		ap.Keys[id] = AccessKey{Name: v.Name, Hash: digestToken(token), Finance: v.Finance, Disabled: v.Disabled, Features: v.Features, Aliases: v.Aliases, Native: v.Native}
 		doc.Apps[app] = ap
 	})
 	c.JSON(200, gin.H{"id": id, "token": token, "revision": rev})
@@ -351,6 +384,7 @@ func (s *Server) updateAppKey(c *gin.Context) {
 			old.Disabled = v.Disabled
 			old.Features = v.Features
 			old.Aliases = v.Aliases
+			old.Native = v.Native
 			ap.Keys[id] = old
 		}
 		doc.Apps[app] = ap
@@ -371,7 +405,7 @@ func (s *Server) activity(c *gin.Context) {
 func (s *Server) overview(c *gin.Context) {
 	actor := currentAdmin(c)
 	actor.platform()
-	rows, e := s.pool.Query(c.Request.Context(), `select o.app,count(distinct o.id),count(distinct o.id) filter(where o.state='review'),coalesce(sum(a.cost),0)::bigint,coalesce(sum(a.reserved) filter(where a.cost is null),0)::bigint
+	rows, e := s.pool.Query(c.Request.Context(), `select o.app,count(distinct o.id),count(distinct o.id) filter(where o.state='review'),coalesce(sum(coalesce(a.confirmed_cost,a.cost)),0)::bigint,coalesce(sum(a.reserved) filter(where a.confirmed_cost is null and a.cost is null),0)::bigint
  from operations o left join attempts a using(app,id) where o.kind='call' and o.created>=date_trunc('day',now(),'UTC') group by o.app order by o.app`)
 	check(e)
 	defer rows.Close()

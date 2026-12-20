@@ -30,6 +30,7 @@ type Alias struct {
 type AccessKey struct {
 	Name, Hash        string
 	Finance, Disabled bool
+	Native            bool
 	Features, Aliases []string
 }
 type runtimeConfig struct {
@@ -96,12 +97,24 @@ func modelProtocol(kind string) string {
 		return "openai-speech"
 	case "transcriptions":
 		return "openai-transcriptions"
+	case "image":
+		return "volc-image"
+	case "video":
+		return "volc-video"
 	}
 	return ""
 }
 func validProtocol(kind, protocol string) bool {
 	if kind == "chat" {
 		return has([]string{"openai-chat", "openai-responses", "anthropic", "gemini"}, protocol)
+	}
+	switch kind {
+	case "image":
+		return has([]string{"volc-image", "ali-image", "openai-image"}, protocol)
+	case "video":
+		return has([]string{"volc-video", "ali-video"}, protocol)
+	case "speech":
+		return has([]string{"openai-speech", "volc-speech", "ali-speech"}, protocol)
 	}
 	return protocol != "" && modelProtocol(kind) == protocol
 }
@@ -209,8 +222,19 @@ func compile(c Config, revision int64) *runtimeConfig {
 		require(ok && m.Name != "" && m.Model != "" && validProtocol(m.Kind, m.Protocol) && has([]string{"free", "pass", "paid"}, m.Lane), 400, "invalid_model")
 		require(m.Cap > 0 && m.Cap <= 1000000000000 && m.Input >= 0 && m.Output >= 0 && m.Input <= 1000000 && m.Output <= 1000000 && (m.Lane != "paid" || m.Input+m.Output > 0), 400, "invalid_cost")
 		require(strings.HasPrefix(m.Path, "/") && !strings.HasPrefix(m.Path, "//") && !strings.ContainsAny(m.Path, "?#\\") && !strings.Contains(m.Path, ".."), 400, "invalid_path")
+		if m.CostUnit == "" {
+			m.CostUnit = "units"
+		}
+		require(has([]string{"units", "tokens"}, m.CostUnit), 400, "invalid_cost_unit")
 		m.URL = strings.TrimRight(s.BaseURL, "/") + strings.ReplaceAll(m.Path, "{model}", url.PathEscape(m.Model))
 		require(secureURL(m.URL), 400, "invalid_model_url")
+		if m.QueryPath != "" {
+			require(strings.HasPrefix(m.QueryPath, "/") && !strings.HasPrefix(m.QueryPath, "//") && strings.Contains(m.QueryPath, "{task_id}") && !strings.ContainsAny(m.QueryPath, "?#\\") && !strings.Contains(m.QueryPath, ".."), 400, "invalid_query_path")
+		}
+		if m.Protocol == "volc-speech" {
+			require(m.ResourceID != "", 400, "resource_required")
+		}
+		require(m.MaxCount >= 0 && m.MaxCount <= 8, 400, "invalid_max_count")
 		m.secret = credentials[m.Supplier]
 		if s.Disabled || m.Disabled {
 			m.secret = ""
@@ -220,7 +244,7 @@ func compile(c Config, revision int64) *runtimeConfig {
 	for id, a := range c.Aliases {
 		validID(id)
 		validateList(a.Models)
-		require(a.Name != "" && has([]string{"chat", "speech", "transcriptions"}, a.Kind), 400, "invalid_alias")
+		require(a.Name != "" && has([]string{"chat", "speech", "transcriptions", "image", "video"}, a.Kind), 400, "invalid_alias")
 		for _, m := range a.Models {
 			p, ok := rt.providers[m]
 			require(ok && p.Kind == a.Kind, 400, "alias_model_kind")
@@ -236,11 +260,19 @@ func compile(c Config, revision int64) *runtimeConfig {
 	}
 	for id, a := range c.Apps {
 		validID(id)
+		for _, host := range a.AssetHosts {
+			require(strings.ToLower(host) == host && !strings.ContainsAny(host, "/:?#@") && strings.Contains(host, "."), 400, "invalid_asset_host")
+		}
 		validatePolicy(normalizedPolicy(a.LogPolicy))
 		for _, rule := range a.LogRules {
 			validatePolicy(rule.Policy)
 		}
 		validateList(a.Grants)
+		validateList(a.NativeSuppliers)
+		for _, id := range a.NativeSuppliers {
+			_, ok := c.Suppliers[id]
+			require(ok, 400, "unknown_supplier")
+		}
 		require(a.Name != "" && a.Limit > 0 && a.UserLimit > 0 && a.Daily > 0 && a.UserDaily > 0 && a.Daily <= 1e15 && a.UserDaily <= 1e15, 400, "invalid_app")
 		for _, alias := range a.Grants {
 			_, ok := c.Aliases[alias]
@@ -265,17 +297,29 @@ func compile(c Config, revision int64) *runtimeConfig {
 			require(e == nil && len(b) == 32, 400, "invalid_key_hash")
 			var hash [32]byte
 			copy(hash[:], b)
-			addKey(hash, identity{app: id, finance: k.Finance, keyID: keyID, features: k.Features, aliases: k.Aliases}, !a.Disabled && !k.Disabled)
+			addKey(hash, identity{app: id, finance: k.Finance, keyID: keyID, features: k.Features, aliases: k.Aliases, native: k.Native}, !a.Disabled && !k.Disabled)
+		}
+		if a.PointTypes == nil {
+			a.PointTypes = map[string]PointType{}
+		}
+		if _, ok := a.PointTypes["general"]; !ok {
+			a.PointTypes["general"] = PointType{Name: "通用积分"}
+		}
+		for id, t := range a.PointTypes {
+			validID(id)
+			require(t.Name != "" && t.CreditLimit >= 0 && t.CreditLimit <= 1000000000, 400, "invalid_point_type")
 		}
 		derived := a
 		derived.Features = map[string]Feature{}
 		for code, f := range a.Features {
 			validID(code)
-			require(f.Name != "" && f.Price >= 0 && f.Price <= 1000000000 && f.PerK >= 0 && f.PerK <= 1000000 && f.Daily > 0 && f.Daily <= 1e15 && f.Limit > 0 && (!f.Order || f.PerK == 0) && has([]string{"free", "pass", "paid"}, f.Lane), 400, "invalid_feature")
+			require(f.Name != "" && f.Price >= 0 && f.Price <= 1000000000 && f.PerK >= 0 && f.PerK <= 1000000 && f.Daily > 0 && f.Daily <= 1e15 && f.Limit > 0 && (!f.Order || f.PerK == 0 || len(f.Rates) > 0) && has([]string{"free", "pass", "paid"}, f.Lane), 400, "invalid_feature")
 			validateList(f.Required)
 			for _, kind := range f.Required {
-				require(has([]string{"chat", "speech", "transcriptions"}, kind), 400, "invalid_required_step")
+				require(has([]string{"chat", "speech", "transcriptions", "image", "video", "business_event"}, kind), 400, "invalid_required_step")
 			}
+			f = normalizeFeature(f)
+			validateBilling(f, a)
 			copy := f
 			copy.Routes = map[string][]string{}
 			for alias, order := range f.Routes {

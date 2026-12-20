@@ -8,6 +8,21 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type AdminAccount struct {
+	Username     string `json:"username"`
+	PasswordHash string `json:"password_hash"`
+	Role         string `json:"role"`
+	App          string `json:"app"`
+	Disabled     bool   `json:"disabled"`
+	MustChange   bool   `json:"must_change"`
+}
+
+type AdminSession struct {
+	TokenHash string             `json:"token_hash"`
+	Username  string             `json:"username"`
+	Expires   pgtype.Timestamptz `json:"expires"`
+}
+
 type Allocation struct {
 	App    string `json:"app"`
 	ID     string `json:"id"`
@@ -16,28 +31,65 @@ type Allocation struct {
 }
 
 type Attempt struct {
-	App         string             `json:"app"`
-	ID          string             `json:"id"`
-	N           int32              `json:"n"`
-	Provider    string             `json:"provider"`
-	Model       string             `json:"model"`
-	Lane        string             `json:"lane"`
-	Status      int32              `json:"status"`
-	InputUnits  pgtype.Int8        `json:"input_units"`
-	OutputUnits pgtype.Int8        `json:"output_units"`
-	Reserved    int64              `json:"reserved"`
-	Cost        pgtype.Int8        `json:"cost"`
-	Created     pgtype.Timestamptz `json:"created"`
+	App           string             `json:"app"`
+	ID            string             `json:"id"`
+	N             int32              `json:"n"`
+	Provider      string             `json:"provider"`
+	Model         string             `json:"model"`
+	Lane          string             `json:"lane"`
+	Status        int32              `json:"status"`
+	InputUnits    pgtype.Int8        `json:"input_units"`
+	OutputUnits   pgtype.Int8        `json:"output_units"`
+	Reserved      int64              `json:"reserved"`
+	Cost          pgtype.Int8        `json:"cost"`
+	Created       pgtype.Timestamptz `json:"created"`
+	CachedUnits   pgtype.Int8        `json:"cached_units"`
+	InputRate     int64              `json:"input_rate"`
+	OutputRate    int64              `json:"output_rate"`
+	Protocol      string             `json:"protocol"`
+	Supplier      string             `json:"supplier"`
+	CostUnit      string             `json:"cost_unit"`
+	ProviderUsage []byte             `json:"provider_usage"`
+	ConfirmedCost pgtype.Int8        `json:"confirmed_cost"`
+}
+
+type ConfigAudit struct {
+	Seq      int64              `json:"seq"`
+	Actor    string             `json:"actor"`
+	App      string             `json:"app"`
+	Action   string             `json:"action"`
+	Target   string             `json:"target"`
+	Revision pgtype.Int8        `json:"revision"`
+	Created  pgtype.Timestamptz `json:"created"`
+}
+
+type CostReconciliation struct {
+	Seq      int64              `json:"seq"`
+	App      string             `json:"app"`
+	ID       string             `json:"id"`
+	N        int32              `json:"n"`
+	Actor    string             `json:"actor"`
+	Amount   int64              `json:"amount"`
+	Evidence string             `json:"evidence"`
+	Created  pgtype.Timestamptz `json:"created"`
 }
 
 type Event struct {
-	Seq     int64              `json:"seq"`
-	App     string             `json:"app"`
-	Member  string             `json:"member"`
-	ID      string             `json:"id"`
-	Event   string             `json:"event"`
-	Points  int64              `json:"points"`
-	Created pgtype.Timestamptz `json:"created"`
+	Seq      int64              `json:"seq"`
+	App      string             `json:"app"`
+	Member   string             `json:"member"`
+	ID       string             `json:"id"`
+	Event    string             `json:"event"`
+	Points   int64              `json:"points"`
+	Created  pgtype.Timestamptz `json:"created"`
+	Currency string             `json:"currency"`
+}
+
+type GatewayConfig struct {
+	Singleton bool               `json:"singleton"`
+	Revision  int64              `json:"revision"`
+	Document  []byte             `json:"document"`
+	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
 }
 
 type Grant struct {
@@ -47,19 +99,88 @@ type Grant struct {
 	Amount   int64              `json:"amount"`
 	Expires  pgtype.Timestamptz `json:"expires"`
 	Reversed bool               `json:"reversed"`
+	Currency string             `json:"currency"`
+}
+
+type MediaAsset struct {
+	App     string             `json:"app"`
+	Member  string             `json:"member"`
+	ID      string             `json:"id"`
+	Kind    string             `json:"kind"`
+	Url     string             `json:"url"`
+	Expires pgtype.Timestamptz `json:"expires"`
+}
+
+type MediaJob struct {
+	App              string             `json:"app"`
+	ID               string             `json:"id"`
+	Member           string             `json:"member"`
+	Feature          string             `json:"feature"`
+	Alias            string             `json:"alias"`
+	Kind             string             `json:"kind"`
+	Provider         string             `json:"provider"`
+	Protocol         string             `json:"protocol"`
+	PollUrl          string             `json:"poll_url"`
+	CredentialCipher string             `json:"credential_cipher"`
+	CredentialEnv    string             `json:"credential_env"`
+	Supplier         string             `json:"supplier"`
+	VendorID         string             `json:"vendor_id"`
+	State            string             `json:"state"`
+	Body             []byte             `json:"body"`
+	Result           []byte             `json:"result"`
+	Native           bool               `json:"native"`
+	NativeResult     []byte             `json:"native_result"`
+	Pricing          []byte             `json:"pricing"`
+	ProviderSnapshot []byte             `json:"provider_snapshot"`
+	NextPoll         pgtype.Timestamptz `json:"next_poll"`
+	Created          pgtype.Timestamptz `json:"created"`
+	Updated          pgtype.Timestamptz `json:"updated"`
 }
 
 type Operation struct {
-	App      string             `json:"app"`
-	ID       string             `json:"id"`
-	Member   string             `json:"member"`
-	Feature  string             `json:"feature"`
-	Required []string           `json:"required"`
-	Modality string             `json:"modality"`
-	Kind     string             `json:"kind"`
-	Digest   string             `json:"digest"`
-	State    string             `json:"state"`
-	Parent   string             `json:"parent"`
-	Points   int64              `json:"points"`
-	Created  pgtype.Timestamptz `json:"created"`
+	App            string             `json:"app"`
+	ID             string             `json:"id"`
+	Member         string             `json:"member"`
+	Feature        string             `json:"feature"`
+	Required       []string           `json:"required"`
+	Modality       string             `json:"modality"`
+	Kind           string             `json:"kind"`
+	Digest         string             `json:"digest"`
+	State          string             `json:"state"`
+	Parent         string             `json:"parent"`
+	Points         int64              `json:"points"`
+	Created        pgtype.Timestamptz `json:"created"`
+	Currency       string             `json:"currency"`
+	DebitMode      string             `json:"debit_mode"`
+	Credit         int64              `json:"credit"`
+	Billing        []byte             `json:"billing"`
+	UsageMilli     pgtype.Int8        `json:"usage_milli"`
+	ExpectedMilli  int64              `json:"expected_milli"`
+	Due            pgtype.Int8        `json:"due"`
+	Alias          string             `json:"alias"`
+	ConfigRevision pgtype.Int8        `json:"config_revision"`
+}
+
+type RequestLog struct {
+	App          string             `json:"app"`
+	ID           string             `json:"id"`
+	Alias        string             `json:"alias"`
+	Mode         string             `json:"mode"`
+	RequestBody  pgtype.Text        `json:"request_body"`
+	ResponseBody pgtype.Text        `json:"response_body"`
+	Expires      pgtype.Timestamptz `json:"expires"`
+}
+
+type UsageReconciliation struct {
+	Seq         int64              `json:"seq"`
+	App         string             `json:"app"`
+	ID          string             `json:"id"`
+	Actor       string             `json:"actor"`
+	Delivered   bool               `json:"delivered"`
+	Known       bool               `json:"known"`
+	InputUnits  pgtype.Int8        `json:"input_units"`
+	OutputUnits pgtype.Int8        `json:"output_units"`
+	CachedUnits pgtype.Int8        `json:"cached_units"`
+	Evidence    string             `json:"evidence"`
+	Created     pgtype.Timestamptz `json:"created"`
 }

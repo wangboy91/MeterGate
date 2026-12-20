@@ -42,32 +42,32 @@ func (s *Server) records(c *gin.Context) {
  where l.app=$1 and l.expires>now() and ($2='' or o.id=$2 or o.member=$2 or o.feature=$2 or l.alias=$2) order by o.created desc limit 100`
 		cols = []string{"id", "member", "feature", "alias", "state", "mode", "input", "output", "created", "expires"}
 	case "attempts":
-		sql = `select o.id,o.parent,o.member,o.feature,o.state,a.provider,a.model,a.lane,a.status,a.input_units,a.output_units,a.created`
-		cols = []string{"id", "parent", "member", "feature", "state", "provider", "model", "lane", "status", "input", "output", "created"}
+		sql = `select o.id,o.parent,o.member,o.feature,o.state,o.modality,a.provider,a.model,a.lane,a.status,a.input_units,a.cached_units,a.output_units,a.provider_usage,a.created`
+		cols = []string{"id", "parent", "member", "feature", "state", "modality", "provider", "model", "lane", "status", "input", "cached", "output", "provider_usage", "created"}
 		if actor.Role == "platform" {
-			sql += ",a.cost,a.reserved"
-			cols = append(cols, "cost", "reserved")
+			sql += ",a.n,a.cost,a.confirmed_cost,a.reserved"
+			cols = append(cols, "attempt", "cost", "confirmed_cost", "reserved")
 		}
 		sql += ` from attempts a join operations o using(app,id) where o.app=$1 and ($2='' or o.id=$2 or o.parent=$2 or o.member=$2 or o.feature=$2) order by a.created desc,a.n desc limit 100`
 	case "requests", "orders", "tasks":
-		sql = `select id,parent,member,feature,modality,state,points,created from operations where app=$1 and ($2='' or id=$2 or member=$2 or parent=$2 or feature=$2)`
-		cols = []string{"id", "parent", "member", "feature", "modality", "state", "points", "created"}
+		sql = `select id,parent,member,feature,modality,state,currency,debit_mode,points,due,created from operations where app=$1 and ($2='' or id=$2 or member=$2 or parent=$2 or feature=$2)`
+		cols = []string{"id", "parent", "member", "feature", "modality", "state", "currency", "mode", "points", "due", "created"}
 		switch c.Param("kind") {
 		case "orders":
 			sql += " and kind='order'"
 		case "tasks":
-			sql += " and kind='call' and modality in ('speech','transcriptions')"
+			sql += " and kind='call' and modality in ('image','video','speech','transcriptions')"
 		default:
 			sql += " and kind='call'"
 		}
 		sql += " order by created desc limit 100"
 	case "members":
-		sql = `select member,count(*)::bigint,coalesce(sum(available),0)::bigint from
-  (select g.member,g.source,case when g.reversed or(g.expires is not null and g.expires<=now()) then 0 else g.amount-coalesce(sum(a.qty) filter(where o.state in ('held','sent','review','paid')),0) end as available
+		sql = `select member,currency,count(*)::bigint,coalesce(sum(available),0)::bigint-(select coalesce(sum(credit),0)::bigint from operations o where o.app=$1 and o.member=x.member and o.currency=x.currency and o.state in ('held','sent','review','paid')) from
+  (select g.member,g.currency,g.source,case when g.reversed or(g.expires is not null and g.expires<=now()) then 0 else g.amount-coalesce(sum(a.qty) filter(where o.state in ('held','sent','review','paid')),0) end as available
    from grants g left join allocations a using(app,source) left join operations o on a.app=o.app and a.id=o.id
    where g.app=$1 and ($2='' or g.member=$2)
-   group by g.app,g.source) x group by member order by member limit 100`
-		cols = []string{"member", "lots", "balance"}
+   group by g.app,g.source) x group by member,currency order by member,currency limit 100`
+		cols = []string{"member", "currency", "lots", "balance"}
 	default:
 		panic(problem{404, "unknown_records"})
 	}
@@ -93,7 +93,7 @@ func (s *Server) adminWalletChange(c *gin.Context) {
 	a.access(app)
 	validID(member)
 	action := c.Param("action")
-	require(has([]string{"grants", "reversals", "refunds"}, action), 404, "unknown_finance_action")
+	require(has([]string{"grants", "reversals", "refunds", "settlements"}, action), 404, "unknown_finance_action")
 	rt := s.state.Load()
 	_, ok := rt.document.Apps[app]
 	require(ok, 404, "unknown_application")
@@ -103,11 +103,14 @@ func (s *Server) adminWalletChange(c *gin.Context) {
 	var body map[string]any
 	// Keep numeric parsing identical to the finance API.
 	var in struct {
-		Amount               int64
-		ExpiresAt, Reference string
+		Amount                         int64
+		ExpiresAt, Reference, Currency string
 	}
 	adminBody(c, &in)
 	body = map[string]any{}
+	if in.Currency != "" {
+		body["currency"] = in.Currency
+	}
 	if action == "grants" {
 		body["amount"] = json.Number(fmt.Sprint(in.Amount))
 		if in.ExpiresAt != "" {
@@ -118,5 +121,85 @@ func (s *Server) adminWalletChange(c *gin.Context) {
 		validID(in.Reference)
 	}
 	r := &request{Server: s, configuration: rt, c: c, app: app, user: member, id: id, body: body, adminActor: a.Username}
+	if action == "settlements" {
+		c.JSON(200, r.settlements())
+		return
+	}
 	c.JSON(200, r.financeAction(fmt.Sprintf("/v1/%s", action)))
+}
+
+func (s *Server) adminTask(c *gin.Context) {
+	actor := currentAdmin(c)
+	app, id := c.Param("app"), c.Param("id")
+	actor.access(app)
+	rows, e := s.pool.Query(c.Request.Context(), `select j.id,j.member,j.feature,j.alias,j.kind,j.provider,j.vendor_id,j.state,o.state,o.currency,o.points,o.due,j.created,j.updated,coalesce(j.result,'{}'::jsonb) from media_jobs j join operations o using(app,id) where j.app=$1 and j.id=$2`, app, id)
+	check(e)
+	records := tableRows(rows, []string{"id", "member", "feature", "alias", "kind", "provider", "vendor_id", "status", "billing_state", "currency", "points", "due", "created", "updated", "result"})
+	rows.Close()
+	require(len(records) == 1, 404, "missing_task")
+	c.JSON(200, records[0])
+}
+func (s *Server) adminTaskCancel(c *gin.Context) {
+	actor := currentAdmin(c)
+	app, id := c.Param("app"), c.Param("id")
+	actor.access(app)
+	var member string
+	e := s.pool.QueryRow(c.Request.Context(), "select member from media_jobs where app=$1 and id=$2", app, id).Scan(&member)
+	require(e == nil, 404, "missing_task")
+	r := &request{Server: s, configuration: s.state.Load(), app: app, user: member, c: c, adminActor: actor.Username}
+	c.JSON(200, r.cancelMedia())
+}
+
+func (s *Server) adminOrderDetail(c *gin.Context) {
+	actor := currentAdmin(c)
+	app, id := c.Param("app"), c.Param("id")
+	actor.access(app)
+	var user string
+	e := s.pool.QueryRow(c.Request.Context(), "select member from operations where app=$1 and id=$2 and kind='order'", app, id).Scan(&user)
+	require(e == nil, 404, "order_not_found")
+	r := &request{Server: s, configuration: s.state.Load(), app: app, user: user, c: c}
+	c.JSON(200, r.orderDetail())
+}
+func (s *Server) adminOrderChange(c *gin.Context) {
+	actor := currentAdmin(c)
+	app, action := c.Param("app"), c.Param("action")
+	actor.access(app)
+	require(has([]string{"start", "budget", "finish"}, action), 404, "unknown_order_action")
+	var in struct {
+		Member, Feature, OrderID, ID string
+		Amount                       *int64
+		Delivered                    bool
+	}
+	adminBody(c, &in)
+	for _, id := range []string{in.Member, in.Feature, in.ID} {
+		validID(id)
+	}
+	if action != "start" {
+		validID(in.OrderID)
+	}
+	b := map[string]any{}
+	if action == "start" && in.Amount != nil {
+		b["budget"] = json.Number(fmt.Sprint(*in.Amount))
+	}
+	if action == "budget" {
+		require(in.Amount != nil, 400, "invalid_budget")
+		b["amount"] = json.Number(fmt.Sprint(*in.Amount))
+	}
+	if action != "start" {
+		b["order_id"] = in.OrderID
+	}
+	if action == "finish" {
+		b["delivered"] = in.Delivered
+	}
+	r := &request{Server: s, configuration: s.state.Load(), app: app, user: in.Member, id: in.ID, feature: in.Feature, c: c, body: b, adminActor: actor.Username}
+	var result any
+	switch action {
+	case "start":
+		result = r.startOrder()
+	case "budget":
+		result = r.increaseOrder()
+	case "finish":
+		result = r.finishOrder()
+	}
+	c.JSON(200, result)
 }

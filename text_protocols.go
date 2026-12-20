@@ -11,17 +11,17 @@ import (
 
 // Normalize the supported text protocols to the public Chat Completions
 // contract. Rich tool calls and streams require separate adapters.
-func (r *request) sendOtherText(p Provider) result {
+func (r *request) otherTextRequest(p Provider, stream bool) *http.Request {
 	var system []string
 	var messages []gin.H
 	for _, item := range r.body["messages"].([]any) {
 		m, ok := item.(map[string]any)
 		if !ok || !has([]string{"system", "user", "assistant"}, str(m["role"])) {
-			return result{status: 400}
+			return nil
 		}
 		content, ok := m["content"].(string)
 		if !ok {
-			return result{status: 400}
+			return nil
 		}
 		if str(m["role"]) == "system" {
 			system = append(system, content)
@@ -33,7 +33,7 @@ func (r *request) sendOtherText(p Provider) result {
 	if v, ok := r.body["max_tokens"]; ok {
 		max = integer(v)
 		if max == 0 {
-			return result{status: 400}
+			return nil
 		}
 	}
 	format, hasFormat := r.body["response_format"].(map[string]any)
@@ -52,7 +52,7 @@ func (r *request) sendOtherText(p Provider) result {
 			case "json_schema":
 				f, ok := format["json_schema"].(map[string]any)
 				if !ok {
-					return result{status: 400}
+					return nil
 				}
 				out := gin.H{"type": "json_schema"}
 				for k, v := range f {
@@ -60,12 +60,12 @@ func (r *request) sendOtherText(p Provider) result {
 				}
 				payload["text"] = gin.H{"format": out}
 			default:
-				return result{status: 400}
+				return nil
 			}
 		}
 	case "anthropic":
 		if hasFormat && str(format["type"]) != "text" {
-			return result{status: 400}
+			return nil
 		}
 		payload = gin.H{"model": p.Model, "messages": messages, "max_tokens": max}
 		if len(system) > 0 {
@@ -92,12 +92,12 @@ func (r *request) sendOtherText(p Provider) result {
 			case "json_schema":
 				schema, ok := format["json_schema"].(map[string]any)
 				if !ok || schema["schema"] == nil {
-					return result{status: 400}
+					return nil
 				}
 				generation["responseMimeType"] = "application/json"
 				generation["responseJsonSchema"] = schema["schema"]
 			default:
-				return result{status: 400}
+				return nil
 			}
 		}
 		payload = gin.H{"contents": contents, "generationConfig": generation}
@@ -105,14 +105,25 @@ func (r *request) sendOtherText(p Provider) result {
 			payload["systemInstruction"] = gin.H{"parts": []gin.H{{"text": strings.Join(system, "\n")}}}
 		}
 	default:
-		return result{status: 400}
+		return nil
 	}
 	if p.Protocol != "gemini" {
 		if v, ok := r.body["temperature"]; ok {
 			payload["temperature"] = v
 		}
 	}
-	req, e := http.NewRequestWithContext(r.c.Request.Context(), "POST", p.URL, bytes.NewReader(encoded(payload)))
+	endpoint := p.URL
+	if stream {
+		if p.Protocol == "gemini" {
+			if !strings.Contains(endpoint, ":generateContent") {
+				return nil
+			}
+			endpoint = strings.Replace(endpoint, ":generateContent", ":streamGenerateContent", 1) + "?alt=sse"
+		} else {
+			payload["stream"] = true
+		}
+	}
+	req, e := http.NewRequestWithContext(r.c.Request.Context(), "POST", endpoint, bytes.NewReader(encoded(payload)))
 	check(e)
 	req.Header.Set("Content-Type", "application/json")
 	switch p.Protocol {
@@ -123,6 +134,13 @@ func (r *request) sendOtherText(p Provider) result {
 		req.Header.Set("x-goog-api-key", p.secret)
 	default:
 		req.Header.Set("Authorization", "Bearer "+p.secret)
+	}
+	return req
+}
+func (r *request) sendOtherText(p Provider) result {
+	req := r.otherTextRequest(p, false)
+	if req == nil {
+		return result{status: 400}
 	}
 	resp, e := r.client.Do(req)
 	if e != nil {
@@ -139,8 +157,13 @@ func (r *request) sendOtherText(p Provider) result {
 	}
 	type segment struct{ Type, Text string }
 	type usage struct {
-		Input  *int64 `json:"input_tokens"`
-		Output *int64 `json:"output_tokens"`
+		Input   *int64 `json:"input_tokens"`
+		Output  *int64 `json:"output_tokens"`
+		Cached  int64  `json:"cache_read_input_tokens"`
+		Created int64  `json:"cache_creation_input_tokens"`
+		Details struct {
+			Cached int64 `json:"cached_tokens"`
+		} `json:"input_tokens_details"`
 	}
 	var v struct {
 		Output        []struct{ Content []segment }
@@ -151,6 +174,7 @@ func (r *request) sendOtherText(p Provider) result {
 			Prompt   *int64 `json:"promptTokenCount"`
 			Output   *int64 `json:"candidatesTokenCount"`
 			Thoughts int64  `json:"thoughtsTokenCount"`
+			Cached   int64  `json:"cachedContentTokenCount"`
 		}
 	}
 	if json.Unmarshal(raw, &v) != nil {
@@ -160,6 +184,12 @@ func (r *request) sendOtherText(p Provider) result {
 	var in, output *int64
 	if v.Usage != nil {
 		in, output = v.Usage.Input, v.Usage.Output
+		out.cached = v.Usage.Details.Cached
+		if p.Protocol == "anthropic" && in != nil {
+			total := *in + v.Usage.Cached + v.Usage.Created
+			in = &total
+			out.cached = v.Usage.Cached
+		}
 	}
 	switch p.Protocol {
 	case "openai-responses":
@@ -174,6 +204,7 @@ func (r *request) sendOtherText(p Provider) result {
 		}
 		if v.UsageMetadata != nil {
 			in, output = v.UsageMetadata.Prompt, v.UsageMetadata.Output
+			out.cached = v.UsageMetadata.Cached
 			if output != nil {
 				n := *output + v.UsageMetadata.Thoughts
 				output = &n
@@ -182,6 +213,7 @@ func (r *request) sendOtherText(p Provider) result {
 	}
 	if in != nil && output != nil && *in >= 0 && *output >= 0 && *in <= 1e9 && *output <= 1e9 {
 		out.input, out.output, out.known = *in, *output, true
+		out.cached = max(0, min(out.cached, out.input))
 	}
 	var content strings.Builder
 	for _, part := range parts {
@@ -190,6 +222,7 @@ func (r *request) sendOtherText(p Provider) result {
 		}
 	}
 	text := content.String()
+	format, hasFormat := r.body["response_format"].(map[string]any)
 	if text == "" || (hasFormat && str(format["type"]) != "text" && !json.Valid([]byte(text))) {
 		return out
 	}

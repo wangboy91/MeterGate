@@ -31,7 +31,7 @@ func TestAdminHotConfiguration(t *testing.T) {
 	exec := func(q string) { _, e := pool.Exec(ctx, q); check(e) }
 	exec("create schema " + schema)
 	defer exec("drop schema " + schema + " cascade")
-	for _, file := range []string{"db/001.sql", "db/002.sql"} {
+	for _, file := range []string{"db/001.sql", "db/002.sql", "db/003.sql"} {
 		b, e := os.ReadFile(file)
 		check(e)
 		exec(string(b))
@@ -174,6 +174,17 @@ func TestAdminHotConfiguration(t *testing.T) {
 	cookie = platformCookie
 	save("/admin/platform/aliases/chat", Alias{Name: "Chat", Kind: "chat", Models: []string{"first"}}, 200)
 	call("three", "first")
+	request("POST", "/admin/apps/a/attempts/one/cost", map[string]any{"Attempt": 1, "Cost": 12, "Evidence": "mock invoice"}, "", 200)
+	var confirmed int64
+	check(pool.QueryRow(ctx, "select confirmed_cost from attempts where app='a' and id='one' and n=1").Scan(&confirmed))
+	if confirmed != 12 {
+		t.Fatal("confirmed cost")
+	}
+	wallet = request("GET", "/admin/apps/a/wallet/u", nil, "", 200)
+	if wallet["balance"] != float64(21) {
+		t.Fatal("cost reconciliation changed points")
+	}
+
 	var raw []byte
 	check(pool.QueryRow(ctx, "select document from gateway_config").Scan(&raw))
 	if strings.Contains(string(raw), "fake-provider-key") || strings.Contains(string(raw), key) {

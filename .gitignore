@@ -11,6 +11,8 @@
 !docs/api.json
 !docs/operations.md
 !docs/admin-api.md
+!docs/media-adapters.md
+!docs/verification-v03.md
 !config.example.json
 !.github/workflows/test.yml
 !web/package*.json

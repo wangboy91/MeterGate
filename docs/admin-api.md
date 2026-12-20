@@ -21,13 +21,14 @@
 | --- | --- | --- |
 | GET | /admin/configuration | 按权限过滤的配置 |
 | PUT | /admin/platform/suppliers/{id} | Name、BaseURL、KeyEnv、Secret、Disabled、ClearCredential |
-| PUT | /admin/platform/models/{id} | Name、Supplier、Model、Kind、Protocol、Path、Lane、Cap、Input、Output、Voices、Disabled |
+| PUT | /admin/platform/models/{id} | Name、Supplier、Model、Kind、Protocol、Path、QueryPath、ResourceID、Lane、Cap、CostUnit、Input、Output、Voices、Sizes、Durations、Resolutions、Aspects、Formats、MaxCount、ReferenceImages、AudioControl、Disabled |
 | PUT | /admin/platform/aliases/{id} | Name、Kind、Models、Disabled |
-| PUT | /admin/platform/apps/{id} | Name、Daily、UserDaily、Limit、UserLimit、Grants、Disabled |
-| PUT | /admin/apps/{app}/features/{id} | Name、Price、PerK、Order、Required、Limit、Disabled。平台还管理 Lane、Daily |
+| PUT | /admin/platform/apps/{id} | Name、Daily、UserDaily、Limit、UserLimit、Grants、NativeSuppliers、AssetHosts、Disabled |
+| PUT | /admin/apps/{app}/features/{id} | Name、Price、PerK、Currency、DebitMode、Rates、Order、Required、Limit、Disabled。平台还管理 Lane、Daily |
 | PUT | /admin/apps/{app}/routes/{id} | Alias、Order、Remove。id 为功能编码，Order 为当前别名候选上游 ID 的顺序 |
-| POST | /admin/apps/{app}/keys | Name、Finance、Disabled、Features、Aliases。仅创建时返回 token |
+| POST | /admin/apps/{app}/keys | Name、Finance、Native、Disabled、Features、Aliases。仅创建时返回 token |
 | PUT | /admin/apps/{app}/keys/{id} | 更新名称、权限范围或启停。用途固定 |
+| PUT | /admin/apps/{app}/point-types/{id} | Name、CreditLimit、Disabled 管理独立积分类型 |
 | PUT | /admin/apps/{app}/log-policy | Policy 与 Rules，精确的 Feature + Alias 组合覆盖默认策略 |
 
 该版本使用 PostgreSQL 持久化完整配置文档。保存前校验引用关系、应用授权、模型类型及预算通道。保存事务同步写入授权审计，提交后发布新内存配置。
@@ -39,7 +40,7 @@
 3. 创建公开别名并绑定一个或多个同类型模型，授权应用。
 4. 应用创建功能，进入功能路由启用该别名并配置调用顺序，创建应用 Key。
 5. 下游继续使用已有的应用 Key、功能编码和别名。后台发布排序、启停或授权时立即生效。新绑定会加入适用通道的候选末尾。移除授权或绑定会同步排除候选。
-6. 当前适配器支持非流式文本四种标准协议、OpenAI 兼容 TTS 与 STT。真实厂商的具体参数和规格仍需逐个联调。图片、视频暂未开放生产适配器。
+6. 当前适配器覆盖四种文本协议及 SSE、火山与阿里的生图、视频及语音，支持开放模型别名和受授权原生媒体代理。真实厂商的具体参数和规格须逐个联调。
 
 ## 运营查询
 
@@ -49,7 +50,13 @@
 | GET | /admin/activity | 操作审计，应用管理员仅自己的事件 |
 | GET | /admin/apps/{app}/records/{kind}?q= | orders、requests、attempts、tasks、members、logs 查询，最多 100 条。q 精确匹配相应编号 |
 | GET | /admin/apps/{app}/wallet/{member} | 钱包、批次及流水，支持 before 游标 |
-| POST | /admin/apps/{app}/wallet/{member}/{action} | grants、refunds、reversals。使用 Idempotency-Key。Amounts 为整数积分，字段 Amount、ExpiresAt、Reference |
+| POST | /admin/apps/{app}/wallet/{member}/{action} | grants、refunds、reversals、settlements。使用 Idempotency-Key。Amount 为整数积分，字段 Currency、Amount、ExpiresAt、Reference |
+| GET | /admin/apps/{app}/orders/{id} | 订单及子请求详情 |
+| POST | /admin/apps/{app}/orders/{action} | start、budget、finish，字段 Member、Feature、OrderID、ID、Amount、Delivered |
+| GET | /admin/apps/{app}/tasks/{id} | 媒体任务及归属、结果与结算 |
+| POST | /admin/apps/{app}/tasks/{id}/cancel | 提交取消请求 |
+| POST | /admin/apps/{app}/reconcile/{id} | 平台核对未知用量或未交付，独立保存依据 |
+| POST | /admin/apps/{app}/attempts/{id}/cost | 平台按尝试编号核实实际成本，字段 Attempt、Cost（微美元）、Evidence，不改变会员积分 |
 | GET | /admin/apps/{app}/logs/{id} | 仅授权且未过期的日志正文与模式 |
 | GET | /v1/models | 应用调用 Key 查询获准的公开别名，可使用 X-Feature-Code 进一步筛选 |
 

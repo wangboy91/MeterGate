@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "MeterGate",
-    "version": "0.1.0-dev"
+    "version": "0.3.0-dev"
   },
   "components": {
     "securitySchemes": {
@@ -77,6 +77,9 @@
                   "expires_at": {
                     "type": "string",
                     "format": "date-time"
+                  },
+                  "currency": {
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -137,6 +140,9 @@
                 "type": "object",
                 "properties": {
                   "reference": {
+                    "type": "string"
+                  },
+                  "currency": {
                     "type": "string"
                   }
                 },
@@ -199,6 +205,9 @@
                 "properties": {
                   "reference": {
                     "type": "string"
+                  },
+                  "currency": {
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -224,6 +233,14 @@
           },
           {
             "name": "before",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "currency",
             "in": "query",
             "required": false,
             "schema": {
@@ -308,7 +325,12 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "properties": {}
+                "properties": {
+                  "budget": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
               }
             }
           }
@@ -390,7 +412,7 @@
     },
     "/v1/chat/completions": {
       "post": {
-        "summary": "非流式对话，重放只返回状态",
+        "summary": "对话调用，支持四种文本协议的 SSE 归一化",
         "parameters": [
           {
             "name": "X-External-User-Id",
@@ -430,6 +452,11 @@
                 "schema": {
                   "type": "object"
                 }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
               }
             }
           },
@@ -461,10 +488,7 @@
                     "type": "integer"
                   },
                   "stream": {
-                    "type": "boolean",
-                    "enum": [
-                      false
-                    ]
+                    "type": "boolean"
                   },
                   "model": {
                     "type": "string"
@@ -566,7 +590,10 @@
                   "response_format": {
                     "type": "string",
                     "enum": [
-                      "mp3"
+                      "auto",
+                      "mp3",
+                      "wav",
+                      "pcm"
                     ]
                   },
                   "model": {
@@ -574,6 +601,10 @@
                   },
                   "order_id": {
                     "type": "string"
+                  },
+                  "max_points": {
+                    "type": "integer",
+                    "minimum": 0
                   }
                 },
                 "required": [
@@ -669,6 +700,10 @@
                   },
                   "order_id": {
                     "type": "string"
+                  },
+                  "max_points": {
+                    "type": "integer",
+                    "minimum": 0
                   }
                 },
                 "required": [
@@ -732,11 +767,14 @@
                   "wav_base64": {
                     "type": "string",
                     "format": "byte"
+                  },
+                  "url": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "type": "string"
                   }
-                },
-                "required": [
-                  "wav_base64"
-                ]
+                }
               }
             }
           }
@@ -932,6 +970,671 @@
           },
           "403": {
             "description": "Forbidden"
+          }
+        }
+      }
+    },
+    "/v1/images/generations": {
+      "post": {
+        "summary": "提交统一生图任务",
+        "security": [
+          {
+            "call": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-External-User-Id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Feature-Code",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "model": {
+                    "type": "string"
+                  },
+                  "prompt": {
+                    "type": "string"
+                  },
+                  "count": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "size": {
+                    "type": "string"
+                  },
+                  "output_format": {
+                    "type": "string"
+                  },
+                  "reference_images": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "asset_id": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  },
+                  "order_id": {
+                    "type": "string"
+                  },
+                  "max_points": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "model",
+                  "prompt",
+                  "count",
+                  "size"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/v1/videos/generations": {
+      "post": {
+        "summary": "提交可恢复视频任务",
+        "security": [
+          {
+            "call": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-External-User-Id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Feature-Code",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "model": {
+                    "type": "string"
+                  },
+                  "prompt": {
+                    "type": "string"
+                  },
+                  "duration_seconds": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "resolution": {
+                    "type": "string"
+                  },
+                  "aspect_ratio": {
+                    "type": "string"
+                  },
+                  "first_frame": {
+                    "type": "object",
+                    "properties": {
+                      "asset_id": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "audio": {
+                    "type": "boolean"
+                  },
+                  "order_id": {
+                    "type": "string"
+                  },
+                  "max_points": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "model",
+                  "prompt",
+                  "duration_seconds",
+                  "resolution",
+                  "aspect_ratio"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/v1/tasks/{id}/cancel": {
+      "post": {
+        "summary": "提交取消请求，按厂商终态核对",
+        "security": [
+          {
+            "call": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-External-User-Id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Feature-Code",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {}
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/v1/orders/budget": {
+      "post": {
+        "summary": "追加组合订单预算",
+        "security": [
+          {
+            "call": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-External-User-Id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Feature-Code",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "order_id": {
+                    "type": "string"
+                  },
+                  "amount": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "order_id",
+                  "amount"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/v1/orders/items": {
+      "post": {
+        "summary": "记录已注册的业务事件",
+        "security": [
+          {
+            "call": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-External-User-Id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Feature-Code",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "order_id": {
+                    "type": "string"
+                  },
+                  "code": {
+                    "type": "string"
+                  },
+                  "quantity": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "order_id",
+                  "code",
+                  "quantity"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/v1/settlements": {
+      "post": {
+        "summary": "显式续结已确认的应付积分",
+        "security": [
+          {
+            "finance": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-External-User-Id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "reference": {
+                    "type": "string"
+                  },
+                  "currency": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "reference"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      }
+    },
+    "/v1/orders/{id}": {
+      "get": {
+        "summary": "查询订单与子用量",
+        "security": [
+          {
+            "call": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-External-User-Id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Order details"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/native/{supplier}/{provider_path}": {
+      "post": {
+        "summary": "授权媒体厂商原生代理",
+        "security": [
+          {
+            "call": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-External-User-Id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Feature-Code",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "supplier",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "provider_path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Model-Alias",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Order-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {}
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error"
+          }
+        }
+      },
+      "get": {
+        "summary": "按原厂商协议查询已归属的任务",
+        "security": [
+          {
+            "call": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "supplier",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "provider_path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-External-User-Id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Vendor response"
+          },
+          "404": {
+            "description": "Not found"
           }
         }
       }
