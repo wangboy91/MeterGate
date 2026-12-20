@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -23,6 +24,8 @@ import (
 type Feature struct {
 	Price, PerK, Daily int64
 	Required           []string
+	Name               string
+	Disabled           bool
 	Limit              int
 	Order              bool
 	Lane               string
@@ -33,31 +36,52 @@ type App struct {
 	Daily, UserDaily   int64
 	Limit, UserLimit   int
 	Features           map[string]Feature
+	Name               string
+	Disabled           bool
+	Grants             []string
+	Keys               map[string]AccessKey
+	LogPolicy          LogPolicy
+	LogRules           []LogRule
 }
 type Provider struct {
 	URL, KeyEnv, Model, Lane, Kind string
 	Cap, Input, Output             int64
 	Voices                         map[string]string
+	Name, Supplier, Protocol, Path string
+	Disabled                       bool
+	secret                         string
 }
 type Config struct {
 	Apps      map[string]App
 	Providers map[string]Provider
+	Suppliers map[string]Supplier
+	Aliases   map[string]Alias
 }
 type Server struct {
 	Config
-	pool     *pgxpool.Pool
-	keys     map[[32]byte]identity
-	slots    chan struct{}
-	media    chan struct{}
-	client   *http.Client
-	cooldown sync.Map
+	pool        *pgxpool.Pool
+	state       atomic.Pointer[runtimeConfig]
+	configMu    sync.Mutex
+	loginSlots  chan struct{}
+	loginMu     sync.Mutex
+	loginWindow time.Time
+	loginCount  int
+	slots       chan struct{}
+	media       chan struct{}
+	client      *http.Client
+	cooldown    sync.Map
 }
 type identity struct {
-	app     string
-	finance bool
+	app               string
+	finance           bool
+	keyID             string
+	features, aliases []string
 }
 type request struct {
 	*Server
+	configuration          *runtimeConfig
+	caller                 identity
+	adminActor             string
 	release                func()
 	c                      *gin.Context
 	app, user, id, feature string
@@ -90,37 +114,10 @@ func integer(x any) int64 {
 }
 func encoded(x any) []byte { b, e := json.Marshal(x); check(e); return b }
 func (s *Server) router() *gin.Engine {
-	s.keys = map[[32]byte]identity{}
-	for name, a := range s.Apps {
-		require(valid.MatchString(name) && a.Limit > 0 && a.UserLimit > 0, 500, "invalid_app")
-		for role, k := range []string{a.KeyEnv, a.FinanceEnv} {
-			secret := os.Getenv(k)
-			h := sha256.Sum256([]byte(secret))
-			_, exists := s.keys[h]
-			require(len(secret) >= 32 && !exists, 500, "missing_or_duplicate_key")
-			s.keys[h] = identity{name, role == 1}
-		}
-		for _, f := range a.Features {
-			require(f.Price >= 0 && f.Price <= 1000000000 && f.PerK >= 0 && f.PerK <= 1000000 && f.Limit > 0 && (!f.Order || f.PerK == 0), 500, "invalid_feature")
-			for _, ids := range f.Routes {
-				for _, id := range ids {
-					p, ok := s.Providers[id]
-					require(ok && (p.Lane != "paid" || p.Input+p.Output > 0) && p.Lane == f.Lane && (p.Lane == "free" || p.Lane == "pass" || p.Lane == "paid") && p.Cap > 0 && p.Cap <= 1000000000000 && p.Input >= 0 && p.Output >= 0 && p.Input <= 1000000 && p.Output <= 1000000 && strings.HasPrefix(p.URL, "https://"), 500, "invalid_route")
-				}
-			}
-		}
+	if s.state.Load() == nil {
+		s.loadConfiguration()
 	}
-	lanes := map[[32]byte]string{}
-	for _, p := range s.Providers {
-		secret := os.Getenv(p.KeyEnv)
-		if secret == "" {
-			continue
-		}
-		h := sha256.Sum256([]byte(secret))
-		_, used := s.keys[h]
-		require(!used && secret != os.Getenv("MG_AUDIT") && (lanes[h] == "" || lanes[h] == p.Lane), 500, "unsafe_credential_reuse")
-		lanes[h] = p.Lane
-	}
+	s.loginSlots = make(chan struct{}, 1)
 	s.media = make(chan struct{}, 1)
 	s.slots = make(chan struct{}, 8)
 	if s.client == nil {
@@ -128,6 +125,8 @@ func (s *Server) router() *gin.Engine {
 	}
 	g := gin.New()
 	s.audit(g)
+	s.adminRoutes(g)
+	g.GET("/v1/models", s.publicModels)
 	g.GET("/health", func(c *gin.Context) { c.Status(200) })
 	handle := func(fin bool, fn func(*request) any) gin.HandlerFunc {
 		return func(c *gin.Context) {
@@ -142,10 +141,11 @@ func (s *Server) router() *gin.Engine {
 				}
 			}()
 			auth, ok := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer ")
-			who, found := s.keys[sha256.Sum256([]byte(auth))]
+			snapshot := s.state.Load()
+			who, found := snapshot.keys[sha256.Sum256([]byte(auth))]
 			require(ok && found && who.finance == fin, 403, "forbidden")
 			c.Header("Cache-Control", "no-store")
-			r := &request{s, nil, c, who.app, c.GetHeader("X-External-User-Id"), c.GetHeader("Idempotency-Key"), c.GetHeader("X-Feature-Code"), nil}
+			r := &request{Server: s, configuration: snapshot, caller: who, c: c, app: who.app, user: c.GetHeader("X-External-User-Id"), id: c.GetHeader("Idempotency-Key"), feature: c.GetHeader("X-Feature-Code")}
 			require(valid.MatchString(r.user), 400, "invalid_member")
 			if c.Request.Method == "POST" {
 				require(valid.MatchString(r.id), 400, "invalid_id")
@@ -232,9 +232,6 @@ func main() {
 	require(os.Getenv("DATABASE_URL") != "", 500, "missing_database_url")
 	gin.SetMode(gin.ReleaseMode)
 	var s Server
-	b, e := os.ReadFile("config.json")
-	check(e)
-	check(json.Unmarshal(b, &s.Config))
 	ctx := context.Background()
 	cfg, e := pgxpool.ParseConfig(os.Getenv("DATABASE_URL"))
 	check(e)
@@ -253,7 +250,12 @@ func main() {
 	_, e = s.pool.Exec(ctx, recoverSQL)
 	check(e)
 	go cleanup()
-	h := http.Server{Addr: "127.0.0.1:8080", Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 220 * time.Second, IdleTimeout: 60 * time.Second}
+	go s.cleanupLogs()
+	listen := os.Getenv("MG_LISTEN")
+	if listen == "" {
+		listen = "127.0.0.1:8080"
+	}
+	h := http.Server{Addr: listen, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 220 * time.Second, IdleTimeout: 60 * time.Second}
 	log.Fatal(h.ListenAndServe())
 }
 

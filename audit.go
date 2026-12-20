@@ -17,7 +17,7 @@ func (s *Server) audit(g *gin.Engine) {
 		return
 	}
 	hash := sha256.Sum256([]byte(secret))
-	_, exists := s.keys[hash]
+	_, exists := s.state.Load().keys[hash]
 	require(!exists, 500, "duplicate_key")
 	g.GET("/internal/attempts", func(c *gin.Context) {
 		token, ok := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer ")

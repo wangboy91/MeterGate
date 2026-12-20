@@ -1,0 +1,198 @@
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func TestAdminHotConfiguration(t *testing.T) {
+	database := os.Getenv("TEST_DATABASE_URL")
+	if database == "" {
+		t.Skip("set TEST_DATABASE_URL")
+	}
+	ctx := context.Background()
+	cfg, e := pgxpool.ParseConfig(database)
+	check(e)
+	schema := fmt.Sprintf("admin_%d", time.Now().UnixNano())
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	pool, e := pgxpool.NewWithConfig(ctx, cfg)
+	check(e)
+	defer pool.Close()
+	exec := func(q string) { _, e := pool.Exec(ctx, q); check(e) }
+	exec("create schema " + schema)
+	defer exec("drop schema " + schema + " cascade")
+	for _, file := range []string{"db/001.sql", "db/002.sql"} {
+		b, e := os.ReadFile(file)
+		check(e)
+		exec(string(b))
+	}
+	t.Setenv("MG_ADMIN_USER", "root")
+	t.Setenv("MG_ADMIN_PASSWORD", "Temporary!123")
+	t.Setenv("MG_MASTER_KEY", base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	mock := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer fake-provider-key" {
+			t.Error("incorrect upstream credential")
+		}
+		var b map[string]any
+		check(json.NewDecoder(r.Body).Decode(&b))
+		fmt.Fprintf(w, `{"choices":[{"message":{"content":%q}}],"usage":{"prompt_tokens":20,"completion_tokens":10}}`, b["model"])
+	}))
+	defer mock.Close()
+	s := &Server{Config: Config{Apps: map[string]App{}, Providers: map[string]Provider{}}, pool: pool, client: mock.Client()}
+	router := s.router()
+	var cookie *http.Cookie
+	var revision int64 = 1
+	request := func(method, path string, body any, auth string, want int) map[string]any {
+		t.Helper()
+		r := httptest.NewRequest(method, path, strings.NewReader(string(encoded(body))))
+		r.Header.Set("Content-Type", "application/json")
+		if cookie != nil {
+			r.AddCookie(cookie)
+		}
+		if auth != "" {
+			r.Header.Set("Authorization", "Bearer "+auth)
+		}
+		r.Header.Set("Idempotency-Key", "initial-grant")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("%s %s got %d: %s", method, path, w.Code, w.Body.String())
+		}
+		for _, c := range w.Result().Cookies() {
+			if c.Name == "mg_admin" {
+				cookie = c
+			}
+		}
+		var out map[string]any
+		if len(w.Body.Bytes()) > 0 {
+			check(json.Unmarshal(w.Body.Bytes(), &out))
+		}
+		return out
+	}
+	login := func(user, p string) {
+		cookie = nil
+		request("POST", "/admin/login", map[string]string{"Username": user, "Password": p}, "", 200)
+	}
+	change := func(old, new string) {
+		request("POST", "/admin/password", map[string]string{"Current": old, "Password": new}, "", 200)
+	}
+	save := func(path string, value any, want int) {
+		t.Helper()
+		out := request("PUT", path, map[string]any{"Revision": revision, "Value": value}, "", want)
+		if want == 200 {
+			revision = int64(out["revision"].(float64))
+		}
+	}
+	login("root", "Temporary!123")
+	request("GET", "/admin/configuration", nil, "", 403)
+	change("Temporary!123", "RootPassword!234")
+	save("/admin/platform/suppliers/shared", supplierInput{Name: "Shared", BaseURL: mock.URL, Secret: "fake-provider-key"}, 200)
+	model := Provider{Name: "first", Supplier: "shared", Model: "first", Kind: "chat", Protocol: "openai-chat", Path: "/v1/chat/completions", Lane: "free", Cap: 1000, Input: 10, Output: 20}
+	save("/admin/platform/models/first", model, 200)
+	model.Name = "second"
+	model.Model = "second"
+	save("/admin/platform/models/second", model, 200)
+	save("/admin/platform/aliases/chat", Alias{Name: "Chat", Kind: "chat", Models: []string{"first", "second"}}, 200)
+	for _, id := range []string{"a", "b"} {
+		save("/admin/platform/apps/"+id, appInput{Name: id, Grants: []string{"chat"}, Daily: 100000, UserDaily: 100000, Limit: 4, UserLimit: 4}, 200)
+	}
+	request("PUT", "/admin/administrators/operator", map[string]any{"Role": "application", "App": "a", "Password": "InitialPassword123"}, "", 200)
+	save("/admin/apps/b/features/explain", featureInput{Name: "Explain", Lane: "free", Daily: 100000, Price: 3, Limit: 2}, 200)
+	save("/admin/apps/b/routes/explain", routeInput{Alias: "chat", Order: []string{"first", "second"}}, 200)
+	platformCookie := cookie
+	login("operator", "InitialPassword123")
+	change("InitialPassword123", "ChangedPassword123")
+	config := request("GET", "/admin/configuration", nil, "", 200)
+	if strings.Contains(string(encoded(config)), "Ciphertext") || strings.Contains(string(encoded(config)), "fake-provider-key") || strings.Contains(string(encoded(config)), "\"Daily\"") || strings.Contains(string(encoded(config)), "\"Input\":") {
+		t.Fatal("sensitive config leaked")
+	}
+	if _, ok := config["apps"].(map[string]any)["b"]; ok {
+		t.Fatal("cross application config")
+	}
+	save("/admin/platform/aliases/chat", Alias{Name: "Changed", Kind: "chat"}, 403)
+	save("/admin/apps/b/routes/explain", routeInput{Alias: "chat", Order: []string{"second"}}, 403)
+	save("/admin/apps/a/features/explain", featureInput{Name: "Explain", Price: 3, Limit: 2, Lane: "paid"}, 200)
+	if s.state.Load().apps["a"].Features["explain"].Lane != "free" {
+		t.Fatal("application changed cost lane")
+	}
+	save("/admin/apps/a/routes/explain", routeInput{Alias: "chat", Order: []string{"first", "second"}}, 200)
+	result := request("POST", "/admin/apps/a/keys", versioned[keyInput]{Revision: revision, Value: keyInput{Name: "business", Features: []string{"explain"}, Aliases: []string{"chat"}}}, "", 200)
+	revision = int64(result["revision"].(float64))
+	key := result["token"].(string)
+	request("POST", "/admin/apps/a/wallet/u/grants", map[string]any{"Amount": 30}, "", 200)
+	request("GET", "/admin/apps/b/records/attempts", nil, "", 403)
+	call := func(id, want string) {
+		t.Helper()
+		r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"chat","messages":[{"role":"user","content":"x"}]}`))
+		r.Header.Set("Authorization", "Bearer "+key)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Idempotency-Key", id)
+		r.Header.Set("X-External-User-Id", "u")
+		r.Header.Set("X-Feature-Code", "explain")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), `"content":"`+want+`"`) {
+			t.Fatalf("call %s: %d %s", id, w.Code, w.Body.String())
+		}
+	}
+	var count int
+	check(pool.QueryRow(ctx, "select count(*) from request_logs where app='a'").Scan(&count))
+	if count != 0 {
+		t.Fatal("unexpected log")
+	}
+	request("PUT", "/admin/apps/a/log-policy", map[string]any{"Revision": revision, "Value": map[string]any{"Policy": LogPolicy{Mode: "stats", Days: 7}, "Rules": []LogRule{{Feature: "explain", Alias: "chat", Policy: LogPolicy{Mode: "content", Days: 1}}}}}, "", 200)
+	revision++
+	call("one", "first")
+	detail := request("GET", "/admin/apps/a/logs/one", nil, "", 200)
+	if detail["mode"] != "content" || !strings.Contains(detail["response"].(string), "first") {
+		t.Fatal("content logging")
+	}
+
+	old := s.state.Load()
+	save("/admin/apps/a/routes/explain", routeInput{Alias: "chat", Order: []string{"second", "first"}}, 200)
+	call("two", "second")
+	exec("update request_logs set expires=now()-interval '1 second' where app='a' and id='one'")
+	request("GET", "/admin/apps/a/logs/one", nil, "", 404)
+	if old.apps["a"].Features["explain"].Routes["chat"][0] != "first" || s.state.Load().apps["b"].Features["explain"].Routes["chat"][0] != "first" {
+		t.Fatal("snapshot or app isolation")
+	}
+	request("PUT", "/admin/apps/a/routes/explain", versioned[routeInput]{Revision: revision - 1, Value: routeInput{Alias: "chat", Order: []string{"first", "second"}}}, "", 409)
+	wallet := request("GET", "/admin/apps/a/wallet/u", nil, "", 200)
+	if wallet["balance"] != float64(24) {
+		t.Fatalf("balance: %v", wallet)
+	}
+	cookie = platformCookie
+	save("/admin/platform/aliases/chat", Alias{Name: "Chat", Kind: "chat", Models: []string{"first"}}, 200)
+	call("three", "first")
+	var raw []byte
+	check(pool.QueryRow(ctx, "select document from gateway_config").Scan(&raw))
+	if strings.Contains(string(raw), "fake-provider-key") || strings.Contains(string(raw), key) {
+		t.Fatal("plaintext secret stored")
+	}
+	reloaded := &Server{pool: pool, client: mock.Client()}
+	reloaded.loadConfiguration()
+	if reloaded.state.Load().revision != revision || reloaded.state.Load().providers["first"].secret != "fake-provider-key" {
+		t.Fatal("persisted config not restored")
+	}
+	save("/admin/platform/apps/a", appInput{Name: "a", Daily: 100000, UserDaily: 100000, Limit: 4, UserLimit: 4, Grants: nil}, 200)
+	r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"chat","messages":[{"role":"user","content":"x"}]}`))
+	r.Header.Set("Authorization", "Bearer "+key)
+	r.Header.Set("Idempotency-Key", "revoked")
+	r.Header.Set("X-External-User-Id", "u")
+	r.Header.Set("X-Feature-Code", "explain")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, r)
+	if w.Code != 403 {
+		t.Fatalf("revoked: %d", w.Code)
+	}
+}

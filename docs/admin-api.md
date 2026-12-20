@@ -1,0 +1,56 @@
+# 管理后台 API
+
+正式后台位于 `/console/`。请求由同源 Vue 应用发出，使用 `mg_admin` HttpOnly 会话 Cookie。平台管理员可管理所有应用，应用管理员只能访问自己的应用 ID。所有配置写入使用当前 `Revision`。版本已变化时返回 409，客户端应刷新配置后重新编辑。
+
+## 管理员
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| POST | /admin/login | Username、Password 登录 |
+| GET | /admin/me | 当前账号、身份、所属应用、待改密状态 |
+| POST | /admin/password | Current、Password 修改本人密码 |
+| POST | /admin/logout | 注销会话 |
+| GET | /admin/administrators | 平台管理员查询账号 |
+| PUT | /admin/administrators/{id} | Role、App、Password、Disabled 保存账号，重置密码时撤销会话 |
+
+## 平台及应用配置
+
+所有下列配置保存请求采用 JSON 对象 `{"Revision":1,"Value":{...}}`。成功返回新的 revision。配置查询返回当前版本与该账号可访问的应用、供应商、上游模型、别名。密钥明文、密文、哈希均不会随配置查询返回。
+
+| 方法 | 路径 | Value |
+| --- | --- | --- |
+| GET | /admin/configuration | 按权限过滤的配置 |
+| PUT | /admin/platform/suppliers/{id} | Name、BaseURL、KeyEnv、Secret、Disabled、ClearCredential |
+| PUT | /admin/platform/models/{id} | Name、Supplier、Model、Kind、Protocol、Path、Lane、Cap、Input、Output、Voices、Disabled |
+| PUT | /admin/platform/aliases/{id} | Name、Kind、Models、Disabled |
+| PUT | /admin/platform/apps/{id} | Name、Daily、UserDaily、Limit、UserLimit、Grants、Disabled |
+| PUT | /admin/apps/{app}/features/{id} | Name、Price、PerK、Order、Required、Limit、Disabled。平台还管理 Lane、Daily |
+| PUT | /admin/apps/{app}/routes/{id} | Alias、Order、Remove。id 为功能编码，Order 为当前别名候选上游 ID 的顺序 |
+| POST | /admin/apps/{app}/keys | Name、Finance、Disabled、Features、Aliases。仅创建时返回 token |
+| PUT | /admin/apps/{app}/keys/{id} | 更新名称、权限范围或启停。用途固定 |
+| PUT | /admin/apps/{app}/log-policy | Policy 与 Rules，精确的 Feature + Alias 组合覆盖默认策略 |
+
+该版本使用 PostgreSQL 持久化完整配置文档。保存前校验引用关系、应用授权、模型类型及预算通道。保存事务同步写入授权审计，提交后发布新内存配置。
+
+### 调用闭环
+
+1. 平台新增 Vercel AI Gateway 供应商，BaseURL 为 `https://ai-gateway.vercel.sh`，填写独立上游 API Key。
+2. 新增上游模型，选择 openai-chat、路径 /v1/chat/completions 和实际厂商模型 ID。
+3. 创建公开别名并绑定一个或多个同类型模型，授权应用。
+4. 应用创建功能，进入功能路由启用该别名并配置调用顺序，创建应用 Key。
+5. 下游继续使用已有的应用 Key、功能编码和别名。后台发布排序、启停或授权时立即生效。新绑定会加入适用通道的候选末尾。移除授权或绑定会同步排除候选。
+6. 当前适配器支持非流式文本四种标准协议、OpenAI 兼容 TTS 与 STT。真实厂商的具体参数和规格仍需逐个联调。图片、视频暂未开放生产适配器。
+
+## 运营查询
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| GET | /admin/overview | 平台应用汇总、调用、待核对及估算成本 |
+| GET | /admin/activity | 操作审计，应用管理员仅自己的事件 |
+| GET | /admin/apps/{app}/records/{kind}?q= | orders、requests、attempts、tasks、members、logs 查询，最多 100 条。q 精确匹配相应编号 |
+| GET | /admin/apps/{app}/wallet/{member} | 钱包、批次及流水，支持 before 游标 |
+| POST | /admin/apps/{app}/wallet/{member}/{action} | grants、refunds、reversals。使用 Idempotency-Key。Amounts 为整数积分，字段 Amount、ExpiresAt、Reference |
+| GET | /admin/apps/{app}/logs/{id} | 仅授权且未过期的日志正文与模式 |
+| GET | /v1/models | 应用调用 Key 查询获准的公开别名，可使用 X-Feature-Code 进一步筛选 |
+
+应用管理员在调用尝试或用量页面只能查看本应用，成本与预算占用仅返回给平台管理员。正文日志默认仅统计，启用内容后单段截取 8 KiB，保留期默认 7 天。原始音频、凭证及认证头不进入日志。

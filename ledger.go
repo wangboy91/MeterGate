@@ -41,7 +41,9 @@ func (u *unit) hold(n int64) {
 	u.mark(u.id, "held", n)
 }
 func (r *request) finance() any {
-	kind := r.c.FullPath()
+	return r.financeAction(r.c.FullPath())
+}
+func (r *request) financeAction(kind string) any {
 	ref := str(r.body["reference"])
 	var out gin.H
 	r.atomic(func(u *unit) {
@@ -69,13 +71,16 @@ func (r *request) finance() any {
 			u.mark(ref, "refunded", n)
 		}
 		u.mark(r.id, "recorded", n)
+		if r.adminActor != "" {
+			u.exec("insert into config_audit(actor,app,action,target) values($1,$2,$3,$4)", r.adminActor, r.app, kind, r.id)
+		}
 		out = gin.H{"state": "recorded", "id": r.id, "points": n}
 	})
 	return out
 }
 func (r *request) plan() Feature {
-	f, ok := r.Apps[r.app].Features[r.feature]
-	require(ok, 403, "feature_denied")
+	f, ok := r.configuration.apps[r.app].Features[r.feature]
+	require(ok && !f.Disabled && (len(r.caller.features) == 0 || has(r.caller.features, r.feature)), 403, "feature_denied")
 	return f
 }
 func (r *request) startOrder() any {
@@ -93,6 +98,7 @@ func (r *request) startOrder() any {
 	return out
 }
 func (r *request) finishOrder() any {
+	require(len(r.caller.features) == 0 || has(r.caller.features, r.feature), 403, "feature_denied")
 	id := str(r.body["order_id"])
 	deliver, ok := r.body["delivered"].(bool)
 	require(ok, 400, "missing_delivery")

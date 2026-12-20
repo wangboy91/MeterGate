@@ -1,0 +1,206 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
+)
+
+type LogPolicy struct {
+	Mode string
+	Days int
+}
+type LogRule struct {
+	Feature, Alias string
+	Policy         LogPolicy
+}
+
+func normalizedPolicy(p LogPolicy) LogPolicy {
+	if p.Mode == "" {
+		return LogPolicy{Mode: "stats", Days: 7}
+	}
+	return p
+}
+func validatePolicy(p LogPolicy) {
+	require(has([]string{"off", "stats", "content"}, p.Mode) && p.Days >= 1 && p.Days <= 365, 400, "invalid_log_policy")
+}
+func (s *Server) saveLogPolicy(c *gin.Context) {
+	a := currentAdmin(c)
+	app := c.Param("app")
+	a.access(app)
+	var in versioned[struct {
+		Policy LogPolicy
+		Rules  []LogRule
+	}]
+	adminBody(c, &in)
+	rev := s.changeConfig(c.Request.Context(), a.Username, app, "log.policy", app, in.Revision, func(doc *Config) {
+		ap, ok := doc.Apps[app]
+		require(ok, 404, "unknown_application")
+		validatePolicy(in.Value.Policy)
+		seen := map[[2]string]bool{}
+		require(len(in.Value.Rules) <= 200, 400, "too_many_log_rules")
+		for _, rule := range in.Value.Rules {
+			_, ok := ap.Features[rule.Feature]
+			require(ok && has(ap.Grants, rule.Alias), 400, "invalid_log_rule")
+			key := [2]string{rule.Feature, rule.Alias}
+			require(!seen[key], 400, "duplicate_item")
+			seen[key] = true
+			validatePolicy(rule.Policy)
+		}
+		ap.LogPolicy = in.Value.Policy
+		ap.LogRules = in.Value.Rules
+		doc.Apps[app] = ap
+	})
+	c.JSON(200, gin.H{"revision": rev})
+}
+func (r *request) policy(alias string) LogPolicy {
+	app := r.configuration.apps[r.app]
+	for _, rule := range app.LogRules {
+		if rule.Feature == r.feature && rule.Alias == alias {
+			return rule.Policy
+		}
+	}
+	return normalizedPolicy(app.LogPolicy)
+}
+func redactLog(v any) any {
+	switch value := v.(type) {
+	case gin.H:
+		return redactLog(map[string]any(value))
+	case map[string]any:
+		out := map[string]any{}
+		for k, v := range value {
+			l := strings.ToLower(k)
+			if l == "audio" || l == "wav_base64" || strings.Contains(l, "key") || strings.Contains(l, "password") || strings.Contains(l, "secret") || strings.Contains(l, "authorization") || strings.Contains(l, "token") && l != "prompt_tokens" && l != "completion_tokens" && l != "total_tokens" {
+				out[k] = "[redacted]"
+			} else {
+				out[k] = redactLog(v)
+			}
+		}
+		return out
+	case []any:
+		out := make([]any, len(value))
+		for i, item := range value {
+			out[i] = redactLog(item)
+		}
+		return out
+	case json.RawMessage:
+		var decoded any
+		if json.Unmarshal(value, &decoded) == nil {
+			return redactLog(decoded)
+		}
+		return nil
+	case []json.RawMessage:
+		out := make([]any, len(value))
+		for i, item := range value {
+			out[i] = redactLog(item)
+		}
+		return out
+	case []gin.H:
+		out := make([]any, len(value))
+		for i, item := range value {
+			out[i] = redactLog(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
+func preview(v any) string {
+	b := encoded(redactLog(v))
+	if len(b) > 8192 {
+		b = b[:8192]
+		for !utf8.Valid(b) {
+			b = b[:len(b)-1]
+		}
+		return string(b) + "…"
+	}
+	return string(b)
+}
+func (r *request) captureLog(alias string, response any, final bool) {
+	p := r.policy(alias)
+	if p.Mode == "off" {
+		return
+	}
+	defer func() {
+		if recover() != nil {
+			log.Print("optional call log failed")
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if final {
+		var result any
+		if p.Mode == "content" && response != nil {
+			result = preview(response)
+		}
+		_, e := r.pool.Exec(ctx, "update request_logs set response_body=$3 where app=$1 and id=$2 and expires>now()", r.app, r.id, result)
+		check(e)
+		return
+	}
+	var request any
+	if p.Mode == "content" {
+		request = preview(r.body)
+	}
+	_, e := r.pool.Exec(ctx, `insert into request_logs(app,id,alias,mode,request_body,expires) values($1,$2,$3,$4,$5,now()+$6*interval '1 day') on conflict do nothing`, r.app, r.id, alias, p.Mode, request, p.Days)
+	check(e)
+}
+func (s *Server) cleanupLogs() {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_, err := s.pool.Exec(ctx, `delete from request_logs where (app,id) in (select app,id from request_logs where expires<=now() order by expires limit 200)`)
+		cancel()
+		if err != nil {
+			log.Print("call log cleanup failed")
+		}
+		<-ticker.C
+	}
+}
+func (s *Server) logDetail(c *gin.Context) {
+	actor := currentAdmin(c)
+	app, id := c.Param("app"), c.Param("id")
+	actor.access(app)
+	var mode string
+	var req, resp *string
+	var expires time.Time
+	e := s.pool.QueryRow(c.Request.Context(), "select mode,request_body,response_body,expires from request_logs where app=$1 and id=$2 and expires>now()", app, id).Scan(&mode, &req, &resp, &expires)
+	require(e != pgx.ErrNoRows, 404, "log_not_found")
+	check(e)
+	c.JSON(200, gin.H{"mode": mode, "request": req, "response": resp, "expires": expires})
+}
+func (s *Server) publicModels(c *gin.Context) {
+	defer adminGuard(c)
+	token, ok := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer ")
+	rt := s.state.Load()
+	who, found := rt.keys[sha256.Sum256([]byte(token))]
+	require(ok && found && !who.finance, 403, "forbidden")
+	out := []gin.H{}
+	app := rt.apps[who.app]
+	feature := c.GetHeader("X-Feature-Code")
+	for _, alias := range app.Grants {
+		a := rt.document.Aliases[alias]
+		if a.Disabled || (len(who.aliases) > 0 && !has(who.aliases, alias)) {
+			continue
+		}
+		for code, f := range app.Features {
+			if f.Disabled || (feature != "" && feature != code) || (len(who.features) > 0 && !has(who.features, code)) {
+				continue
+			}
+			if len(f.Routes[alias]) > 0 {
+				out = append(out, gin.H{"id": alias, "object": "model", "owned_by": "metergate", "kind": a.Kind})
+				break
+			}
+		}
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"object": "list", "data": out})
+}

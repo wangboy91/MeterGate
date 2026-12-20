@@ -132,7 +132,7 @@ func (r *request) sendAudio(p Provider) result {
 	req, e := http.NewRequest("POST", p.URL, &buf)
 	check(e)
 	req.Header.Set("Content-Type", ct)
-	req.Header.Set("Authorization", "Bearer "+os.Getenv(p.KeyEnv))
+	req.Header.Set("Authorization", "Bearer "+p.secret)
 	resp, e := r.client.Do(req)
 	if e != nil {
 		return result{}
@@ -161,6 +161,9 @@ func (r *request) sendAudio(p Provider) result {
 		return res
 	}
 	res.body = gin.H{"task_id": r.id}
+	if p.Kind == "transcriptions" {
+		res.body["text"] = string(raw)
+	}
 	res.known = true
 	res.input = units
 	return res

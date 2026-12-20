@@ -7,13 +7,12 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"os"
 	"time"
 )
 
 func within(current, extra, limit int64) bool { return limit > 0 && current <= limit-extra }
 func (u *unit) reserve(f Feature, p Provider, id string, n int) bool {
-	a := u.Apps[u.app]
+	a := u.configuration.apps[u.app]
 	var app, user, feature int64
 	check(u.row(`select coalesce(sum(coalesce(cost,reserved)),0),
  coalesce(sum(coalesce(cost,reserved)) filter(where member=$2),0),
@@ -27,7 +26,7 @@ func (u *unit) reserve(f Feature, p Provider, id string, n int) bool {
 	return true
 }
 func (u *unit) admit(f Feature, parent string, price int64) {
-	a := u.Apps[u.app]
+	a := u.configuration.apps[u.app]
 	var total, member, feature int
 	check(u.row("select count(*),count(*) filter(where member=$2),count(*) filter(where feature=$3) from operations where app=$1 and state='sent'", u.app, u.user, u.feature).Scan(&total, &member, &feature))
 	require(total < a.Limit && member < a.UserLimit && feature < f.Limit, 429, "busy")
@@ -52,6 +51,9 @@ func (r *request) send(p Provider) result {
 	if p.Kind != "chat" {
 		return r.sendAudio(p)
 	}
+	if p.Protocol != "openai-chat" {
+		return r.sendOtherText(p)
+	}
 	payload := gin.H{"messages": r.body["messages"], "model": p.Model}
 	for _, key := range []string{"response_format", "temperature", "max_tokens"} {
 		if v, ok := r.body[key]; ok {
@@ -60,7 +62,7 @@ func (r *request) send(p Provider) result {
 	}
 	req, e := http.NewRequestWithContext(r.c.Request.Context(), "POST", p.URL, bytes.NewReader(encoded(payload)))
 	check(e)
-	req.Header.Set("Authorization", "Bearer "+os.Getenv(p.KeyEnv))
+	req.Header.Set("Authorization", "Bearer "+p.secret)
 	req.Header.Set("Content-Type", "application/json")
 	resp, e := r.client.Do(req)
 	if e != nil {
@@ -132,13 +134,19 @@ func (r *request) dispatch(f Feature, alias, parent, kind string, async bool) an
 			}
 		}
 	}
+	require(len(r.caller.aliases) == 0 || has(r.caller.aliases, alias), 403, "alias_denied")
 	var routes []string
 	for _, id := range f.Routes[alias] {
-		p := r.Providers[id]
+		p := r.configuration.providers[id]
 		if until, ok := r.cooldown.Load(id); ok && time.Now().Before(until.(time.Time)) {
 			continue
 		}
-		if p.Model != "REPLACE_WITH_ALLOWED_MODEL" && p.Kind == kind && (kind != "speech" || p.Voices[str(r.body["voice"])] != "") && os.Getenv(p.KeyEnv) != "" {
+		if p.Protocol == "anthropic" {
+			if format, ok := r.body["response_format"].(map[string]any); ok && str(format["type"]) != "text" {
+				continue
+			}
+		}
+		if p.Model != "REPLACE_WITH_ALLOWED_MODEL" && p.Kind == kind && (kind != "speech" || p.Voices[str(r.body["voice"])] != "") && p.secret != "" {
 			routes = append(routes, id)
 			if len(routes) == 2 {
 				break
@@ -158,7 +166,7 @@ func (r *request) dispatch(f Feature, alias, parent, kind string, async bool) an
 		u.exec("update operations set modality=$3 where app=$1 and id=$2", r.app, r.id, kind)
 		require(len(routes) > 0, 403, "route_unavailable")
 		u.admit(f, parent, price)
-		require(u.reserve(f, r.Providers[routes[0]], routes[0], 1), 429, "daily_budget")
+		require(u.reserve(f, r.configuration.providers[routes[0]], routes[0], 1), 429, "daily_budget")
 	})
 	if replay != nil {
 		if async {
@@ -166,6 +174,7 @@ func (r *request) dispatch(f Feature, alias, parent, kind string, async bool) an
 		}
 		return replay
 	}
+	r.captureLog(alias, nil, false)
 	if async {
 		copy := *r
 		copy.c = nil
@@ -186,7 +195,7 @@ func (r *request) dispatch(f Feature, alias, parent, kind string, async bool) an
 }
 func (r *request) execute(f Feature, price int64, routes []string) any {
 	for i, id := range routes {
-		p := r.Providers[id]
+		p := r.configuration.providers[id]
 		res := r.send(p)
 		if res.status == 429 {
 			r.cooldown.Store(id, time.Now().Add(time.Minute))
@@ -207,7 +216,7 @@ func (r *request) execute(f Feature, price int64, routes []string) any {
 			u.exec("update attempts set status=$4,input_units=$5,output_units=$6,cost=$7 where app=$1 and id=$2 and n=$3", r.app, r.id, i+1, res.status, in, out, cost)
 			if retry {
 				next := routes[i+1]
-				retry = u.reserve(f, r.Providers[next], next, i+2)
+				retry = u.reserve(f, r.configuration.providers[next], next, i+2)
 				if retry {
 					return
 				}
@@ -238,6 +247,7 @@ func (r *request) execute(f Feature, price int64, routes []string) any {
 		if retry {
 			continue
 		}
+		r.captureLog(str(r.body["model"]), res.body, true)
 		require(res.body != nil, 502, "upstream_failed")
 		return res.body
 	}

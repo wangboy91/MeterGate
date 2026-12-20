@@ -10,6 +10,7 @@
 !NOTICE.md
 !docs/api.json
 !docs/operations.md
+!docs/admin-api.md
 !config.example.json
 !.github/workflows/test.yml
 !web/package*.json
