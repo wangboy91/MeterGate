@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -31,25 +32,40 @@ func (s *Server) records(c *gin.Context) {
 	require(exists, 404, "unknown_application")
 	filter := c.Query("q")
 	require(len(filter) <= 128, 400, "invalid_search")
+	offset := 0
+	if raw := c.Query("offset"); raw != "" {
+		var err error
+		offset, err = strconv.Atoi(raw)
+		require(err == nil && offset >= 0 && offset <= 1000000, 400, "invalid_offset")
+	}
 	var sql string
 	var cols []string
+	args := []any{app, filter}
 	switch c.Param("kind") {
 	case "logs":
-		sql = `select o.id,o.member,o.feature,l.alias,o.state,l.mode,
- (select sum(input_units)::bigint from attempts a where a.app=o.app and a.id=o.id),
- (select sum(output_units)::bigint from attempts a where a.app=o.app and a.id=o.id),
+		sql = `select o.id,o.member,o.feature,l.alias,o.modality,o.state,l.mode,l.mode,o.access_key_id,a.supplier,a.model,a.input_units,a.cached_units,a.output_units,o.currency,o.points,
  o.created,l.expires from request_logs l join operations o using(app,id)
- where l.app=$1 and l.expires>now() and ($2='' or o.id=$2 or o.member=$2 or o.feature=$2 or l.alias=$2) order by o.created desc limit 100`
-		cols = []string{"id", "member", "feature", "alias", "state", "mode", "input", "output", "created", "expires"}
+ left join lateral(select supplier,model,input_units,cached_units,output_units from attempts where app=o.app and id=o.id order by n desc limit 1) a on true
+	 where l.app=$1 and l.expires>now() and ($2='' or o.id=$2 or o.member=$2 or o.feature=$2 or l.alias=$2) order by o.created desc,o.id desc limit 100`
+		cols = []string{"id", "member", "feature", "alias", "modality", "state", "mode", "log_mode", "key_id", "supplier", "model", "input", "cached", "output", "currency", "points", "created", "expires"}
 	case "attempts":
-		sql = `select o.id,o.parent,o.member,o.feature,o.state,o.modality,a.provider,a.model,a.lane,a.status,a.input_units,a.cached_units,a.output_units,a.provider_usage,a.created`
-		cols = []string{"id", "parent", "member", "feature", "state", "modality", "provider", "model", "lane", "status", "input", "cached", "output", "provider_usage", "created"}
+		sql = `select o.id,o.parent,o.member,o.feature,o.alias,o.state,o.modality,a.n,a.supplier,a.provider,a.model,a.protocol,a.lane,a.status,a.input_units,a.cached_units,a.output_units,a.provider_usage,a.created`
+		cols = []string{"id", "parent", "member", "feature", "alias", "state", "modality", "attempt", "supplier", "provider", "model", "protocol", "lane", "status", "input", "cached", "output", "provider_usage", "created"}
 		if actor.Role == "platform" {
-			sql += ",a.n,a.cost,a.confirmed_cost,a.reserved"
-			cols = append(cols, "attempt", "cost", "confirmed_cost", "reserved")
+			sql += ",a.cost,a.confirmed_cost,a.reserved"
+			cols = append(cols, "cost", "confirmed_cost", "reserved")
 		}
-		sql += ` from attempts a join operations o using(app,id) where o.app=$1 and ($2='' or o.id=$2 or o.parent=$2 or o.member=$2 or o.feature=$2) order by a.created desc,a.n desc limit 100`
-	case "requests", "orders", "tasks":
+		sql += ` from attempts a join operations o using(app,id) where o.app=$1 and ($2='' or o.id=$2 or o.parent=$2 or o.member=$2 or o.feature=$2 or o.alias=$2) order by a.created desc,o.id desc,a.n desc limit 100`
+	case "requests":
+		feature, alias := c.Query("feature"), c.Query("alias")
+		require(len(feature) <= 128 && len(alias) <= 128, 400, "invalid_search")
+		args = append(args, feature, alias)
+		sql = `select o.id,o.member,o.feature,o.alias,o.modality,o.state,a.supplier,a.model,a.input_units,a.cached_units,a.output_units,o.currency,o.debit_mode,o.points,o.due,o.parent,o.created
+ from operations o left join lateral(select supplier,model,input_units,cached_units,output_units from attempts where app=o.app and id=o.id order by n desc limit 1) a on true
+ where o.app=$1 and o.kind='call' and ($2='' or o.id=$2 or o.member=$2 or o.parent=$2 or o.feature=$2 or o.alias=$2)
+ and ($3='' or o.feature=$3) and ($4='' or o.alias=$4) order by o.created desc,o.id desc limit 100`
+		cols = []string{"id", "member", "feature", "alias", "modality", "state", "supplier", "model", "input", "cached", "output", "currency", "mode", "points", "due", "parent", "created"}
+	case "orders", "tasks":
 		sql = `select id,parent,member,feature,modality,state,currency,debit_mode,points,due,created from operations where app=$1 and ($2='' or id=$2 or member=$2 or parent=$2 or feature=$2)`
 		cols = []string{"id", "parent", "member", "feature", "modality", "state", "currency", "mode", "points", "due", "created"}
 		switch c.Param("kind") {
@@ -57,24 +73,67 @@ func (s *Server) records(c *gin.Context) {
 			sql += " and kind='order'"
 		case "tasks":
 			sql += " and kind='call' and modality in ('image','video','speech','transcriptions')"
-		default:
-			sql += " and kind='call'"
 		}
-		sql += " order by created desc limit 100"
+		sql += " order by created desc,id desc limit 100"
 	case "members":
-		sql = `select member,currency,count(*)::bigint,coalesce(sum(available),0)::bigint-(select coalesce(sum(credit),0)::bigint from operations o where o.app=$1 and o.member=x.member and o.currency=x.currency and o.state in ('held','sent','review','paid')) from
-  (select g.member,g.currency,g.source,case when g.reversed or(g.expires is not null and g.expires<=now()) then 0 else g.amount-coalesce(sum(a.qty) filter(where o.state in ('held','sent','review','paid')),0) end as available
-   from grants g left join allocations a using(app,source) left join operations o on a.app=o.app and a.id=o.id
-   where g.app=$1 and ($2='' or g.member=$2)
-   group by g.app,g.source) x group by member,currency order by member,currency limit 100`
+		sql = `with wallets as (
+ select member,currency from grants where app=$1 and ($2='' or member=$2)
+ union select member,currency from operations where app=$1 and ($2='' or member=$2) and (kind='call' or kind='order')
+ ), credits as (
+ select member,currency,sum(credit)::bigint as used from operations where app=$1 and ($2='' or member=$2) and state in ('held','sent','review','paid') group by member,currency
+ ), balances as (
+ select g.member,g.currency,count(*)::bigint as lots,coalesce(sum(case when g.reversed or(g.expires is not null and g.expires<=now()) then 0 else g.amount-coalesce(x.spent,0) end),0)::bigint as available
+ from grants g left join lateral(select sum(a.qty) spent from allocations a join operations o using(app,id) where a.app=g.app and a.source=g.source and o.state in ('held','sent','review','paid')) x on true
+ where g.app=$1 and ($2='' or g.member=$2) group by g.member,g.currency
+ ) select w.member,w.currency,coalesce(b.lots,0),coalesce(b.available,0)-coalesce(c.used,0) from wallets w
+ left join balances b using(member,currency) left join credits c using(member,currency) order by w.member,w.currency limit 100`
 		cols = []string{"member", "currency", "lots", "balance"}
 	default:
 		panic(problem{404, "unknown_records"})
 	}
-	rows, e := s.pool.Query(c.Request.Context(), sql, app, filter)
+	args = append(args, offset)
+	sql += fmt.Sprintf(" offset $%d", len(args))
+	rows, e := s.pool.Query(c.Request.Context(), sql, args...)
 	check(e)
 	defer rows.Close()
 	c.JSON(200, tableRows(rows, cols))
+}
+
+// The request remains traceable through immutable accounting and attempt records even after optional logs expire.
+func (s *Server) adminRequestDetail(c *gin.Context) {
+	actor := currentAdmin(c)
+	app, id := c.Param("app"), c.Param("id")
+	actor.access(app)
+	ctx := c.Request.Context()
+	rows, e := s.pool.Query(ctx, `select id,member,feature,alias,modality,parent,access_key_id,state,currency,debit_mode,points,due,usage_milli,expected_milli,config_revision,billing,created
+ from operations where app=$1 and id=$2 and kind='call'`, app, id)
+	check(e)
+	items := tableRows(rows, []string{"id", "member", "feature", "alias", "modality", "parent", "key_id", "state", "currency", "mode", "points", "due", "usage_milli", "expected_milli", "revision", "pricing", "created"})
+	rows.Close()
+	require(len(items) == 1, 404, "request_not_found")
+	sql := `select n,supplier,provider,model,protocol,lane,status,input_units,cached_units,output_units,provider_usage,created`
+	columns := []string{"attempt", "supplier", "provider", "model", "protocol", "lane", "status", "input", "cached", "output", "provider_usage", "created"}
+	if actor.Role == "platform" {
+		sql += ",cost,confirmed_cost,reserved"
+		columns = append(columns, "cost", "confirmed_cost", "reserved")
+	}
+	rows, e = s.pool.Query(ctx, sql+` from attempts where app=$1 and id=$2 order by n`, app, id)
+	check(e)
+	attempts := tableRows(rows, columns)
+	rows.Close()
+	rows, e = s.pool.Query(ctx, `select seq,event,points,currency,created from events where app=$1 and id=$2 order by seq`, app, id)
+	check(e)
+	events := tableRows(rows, []string{"seq", "event", "points", "currency", "created"})
+	rows.Close()
+	rows, e = s.pool.Query(ctx, `select mode,request_body,response_body,expires from request_logs where app=$1 and id=$2 and expires>now()`, app, id)
+	check(e)
+	logs := tableRows(rows, []string{"mode", "request", "response", "expires"})
+	rows.Close()
+	var savedLog any
+	if len(logs) > 0 {
+		savedLog = logs[0]
+	}
+	c.JSON(200, gin.H{"request": items[0], "attempts": attempts, "events": events, "log": savedLog})
 }
 func (s *Server) adminWallet(c *gin.Context) {
 	a := currentAdmin(c)

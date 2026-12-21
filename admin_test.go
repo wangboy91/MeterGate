@@ -31,7 +31,7 @@ func TestAdminHotConfiguration(t *testing.T) {
 	exec := func(q string) { _, e := pool.Exec(ctx, q); check(e) }
 	exec("create schema " + schema)
 	defer exec("drop schema " + schema + " cascade")
-	for _, file := range []string{"db/001.sql", "db/002.sql", "db/003.sql"} {
+	for _, file := range []string{"db/001.sql", "db/002.sql", "db/003.sql", "db/004.sql"} {
 		b, e := os.ReadFile(file)
 		check(e)
 		exec(string(b))
@@ -40,11 +40,19 @@ func TestAdminHotConfiguration(t *testing.T) {
 	t.Setenv("MG_ADMIN_PASSWORD", "Temporary!123")
 	t.Setenv("MG_MASTER_KEY", base64.StdEncoding.EncodeToString(make([]byte, 32)))
 	mock := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer fake-provider-key" {
-			t.Error("incorrect upstream credential")
-		}
 		var b map[string]any
 		check(json.NewDecoder(r.Body).Decode(&b))
+		wantKey := "Bearer fake-provider-key"
+		if b["model"] == "second" {
+			wantKey = "Bearer another-provider-key"
+		}
+		if r.Header.Get("Authorization") != wantKey {
+			t.Error("incorrect upstream credential")
+		}
+		if r.URL.Path == "/limited" {
+			w.WriteHeader(429)
+			return
+		}
 		fmt.Fprintf(w, `{"choices":[{"message":{"content":%q}}],"usage":{"prompt_tokens":20,"completion_tokens":10}}`, b["model"])
 	}))
 	defer mock.Close()
@@ -75,7 +83,13 @@ func TestAdminHotConfiguration(t *testing.T) {
 		}
 		var out map[string]any
 		if len(w.Body.Bytes()) > 0 {
-			check(json.Unmarshal(w.Body.Bytes(), &out))
+			if strings.HasPrefix(w.Body.String(), "[") {
+				var items []map[string]any
+				check(json.Unmarshal(w.Body.Bytes(), &items))
+				out = map[string]any{"items": items}
+			} else {
+				check(json.Unmarshal(w.Body.Bytes(), &out))
+			}
 		}
 		return out
 	}
@@ -99,8 +113,10 @@ func TestAdminHotConfiguration(t *testing.T) {
 	save("/admin/platform/suppliers/shared", supplierInput{Name: "Shared", BaseURL: mock.URL, Secret: "fake-provider-key"}, 200)
 	model := Provider{Name: "first", Supplier: "shared", Model: "first", Kind: "chat", Protocol: "openai-chat", Path: "/v1/chat/completions", Lane: "free", Cap: 1000, Input: 10, Output: 20}
 	save("/admin/platform/models/first", model, 200)
+	save("/admin/platform/suppliers/another", supplierInput{Name: "Another", BaseURL: mock.URL, Secret: "another-provider-key"}, 200)
 	model.Name = "second"
 	model.Model = "second"
+	model.Supplier = "another"
 	save("/admin/platform/models/second", model, 200)
 	save("/admin/platform/aliases/chat", Alias{Name: "Chat", Kind: "chat", Models: []string{"first", "second"}}, 200)
 	for _, id := range []string{"a", "b"} {
@@ -122,6 +138,10 @@ func TestAdminHotConfiguration(t *testing.T) {
 	save("/admin/platform/aliases/chat", Alias{Name: "Changed", Kind: "chat"}, 403)
 	save("/admin/apps/b/routes/explain", routeInput{Alias: "chat", Order: []string{"second"}}, 403)
 	save("/admin/apps/a/features/explain", featureInput{Name: "Explain", Price: 3, Limit: 2, Lane: "paid"}, 200)
+	quote := request("POST", "/admin/apps/a/features/explain/quote", map[string]any{"Kind": "chat", "Input": 20, "Output": 10}, "", 200)
+	if quote["points"] != float64(3) || quote["currency"] != "general" {
+		t.Fatalf("fixed-price quote: %v", quote)
+	}
 	if s.state.Load().apps["a"].Features["explain"].Lane != "free" {
 		t.Fatal("application changed cost lane")
 	}
@@ -129,22 +149,29 @@ func TestAdminHotConfiguration(t *testing.T) {
 	result := request("POST", "/admin/apps/a/keys", versioned[keyInput]{Revision: revision, Value: keyInput{Name: "business", Features: []string{"explain"}, Aliases: []string{"chat"}}}, "", 200)
 	revision = int64(result["revision"].(float64))
 	key := result["token"].(string)
+	keyID := result["id"].(string)
 	request("POST", "/admin/apps/a/wallet/u/grants", map[string]any{"Amount": 30}, "", 200)
 	request("GET", "/admin/apps/b/records/attempts", nil, "", 403)
-	call := func(id, want string) {
+	callAs := func(id, want, user, feature, expectedApp string, status int) map[string]any {
 		t.Helper()
 		r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"chat","messages":[{"role":"user","content":"x"}]}`))
 		r.Header.Set("Authorization", "Bearer "+key)
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Idempotency-Key", id)
-		r.Header.Set("X-External-User-Id", "u")
-		r.Header.Set("X-Feature-Code", "explain")
+		r.Header.Set("X-External-User-Id", user)
+		r.Header.Set("X-Feature-Code", feature)
+		r.Header.Set("X-MeterGate-Application", expectedApp)
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, r)
-		if w.Code != 200 || !strings.Contains(w.Body.String(), `"content":"`+want+`"`) {
+		if w.Code != status || (want != "" && !strings.Contains(w.Body.String(), `"content":"`+want+`"`)) {
 			t.Fatalf("call %s: %d %s", id, w.Code, w.Body.String())
 		}
+		var parsed map[string]any
+		check(json.Unmarshal(w.Body.Bytes(), &parsed))
+		return parsed
 	}
+	call := func(id, want string) { callAs(id, want, "u", "explain", "a", 200) }
+	callAs("wrong-app", "", "u", "explain", "b", 403)
 	var count int
 	check(pool.QueryRow(ctx, "select count(*) from request_logs where app='a'").Scan(&count))
 	if count != 0 {
@@ -157,12 +184,37 @@ func TestAdminHotConfiguration(t *testing.T) {
 	if detail["mode"] != "content" || !strings.Contains(detail["response"].(string), "first") {
 		t.Fatal("content logging")
 	}
+	trace := request("GET", "/admin/apps/a/requests/one", nil, "", 200)
+	callInfo := trace["request"].(map[string]any)
+	attempt := trace["attempts"].([]any)[0].(map[string]any)
+	if callInfo["key_id"] == "" || callInfo["alias"] != "chat" || callInfo["points"] != float64(3) || callInfo["pricing"].(map[string]any)["Price"] != float64(3) || attempt["supplier"] != "shared" || attempt["input"] != float64(20) || attempt["output"] != float64(10) {
+		t.Fatalf("incomplete trace: %v", trace)
+	}
+	if _, ok := attempt["cost"]; ok {
+		t.Fatal("upstream cost leaked to application")
+	}
+	request("GET", "/admin/apps/b/requests/one", nil, "", 403)
 
 	old := s.state.Load()
 	save("/admin/apps/a/routes/explain", routeInput{Alias: "chat", Order: []string{"second", "first"}}, 200)
 	call("two", "second")
+	trace = request("GET", "/admin/apps/a/requests/two", nil, "", 200)
+	if trace["attempts"].([]any)[0].(map[string]any)["supplier"] != "another" || trace["request"].(map[string]any)["key_id"] != callInfo["key_id"] {
+		t.Fatal("route switch trace does not identify the new supplier and unchanged downstream key")
+	}
+	recent := request("GET", "/admin/apps/a/records/requests?feature=explain&alias=chat", nil, "", 200)["items"].([]map[string]any)
+	if len(recent) != 2 || recent[0]["model"] != "second" || recent[1]["model"] != "first" {
+		t.Fatalf("incorrect routing history: %v", recent)
+	}
+	if next := request("GET", "/admin/apps/a/records/requests?offset=1", nil, "", 200)["items"].([]map[string]any); len(next) != 1 || next[0]["id"] != "one" {
+		t.Fatal("record offset did not advance")
+	}
 	exec("update request_logs set expires=now()-interval '1 second' where app='a' and id='one'")
 	request("GET", "/admin/apps/a/logs/one", nil, "", 404)
+	trace = request("GET", "/admin/apps/a/requests/one", nil, "", 200)
+	if trace["log"] != nil || len(trace["events"].([]any)) == 0 {
+		t.Fatal("expired content affected accounting trace")
+	}
 	if old.apps["a"].Features["explain"].Routes["chat"][0] != "first" || s.state.Load().apps["b"].Features["explain"].Routes["chat"][0] != "first" {
 		t.Fatal("snapshot or app isolation")
 	}
@@ -184,6 +236,48 @@ func TestAdminHotConfiguration(t *testing.T) {
 	if wallet["balance"] != float64(21) {
 		t.Fatal("cost reconciliation changed points")
 	}
+	// A definitive 429 must record both upstream attempts but settle the call only once.
+	model.Path = "/limited"
+	save("/admin/platform/models/second", model, 200)
+	save("/admin/platform/aliases/chat", Alias{Name: "Chat", Kind: "chat", Models: []string{"first", "second"}}, 200)
+	trace = request("GET", "/admin/apps/a/requests/three", nil, "", 200)
+	if trace["attempts"].([]any)[0].(map[string]any)["cost"] == nil {
+		t.Fatal("platform cannot see costs")
+	}
+	cookie = nil
+	login("operator", "ChangedPassword123")
+	save("/admin/apps/a/routes/explain", routeInput{Alias: "chat", Order: []string{"second", "first"}}, 200)
+	call("fallback", "first")
+	trace = request("GET", "/admin/apps/a/requests/fallback", nil, "", 200)
+	attempts := trace["attempts"].([]any)
+	if len(attempts) != 2 || attempts[0].(map[string]any)["status"] != float64(429) || attempts[1].(map[string]any)["status"] != float64(200) {
+		t.Fatalf("missing fallback trace: %v", attempts)
+	}
+	if wallet = request("GET", "/admin/apps/a/wallet/u", nil, "", 200); wallet["balance"] != float64(18) {
+		t.Fatal("fallback charged more than once")
+	}
+	save("/admin/apps/a/point-types/creative", PointType{Name: "Creative", CreditLimit: 10}, 200)
+	save("/admin/apps/a/features/video-quote", featureInput{Name: "Video quote", Price: 60, Limit: 1, Currency: "creative", Rates: []Rate{{Metric: "video_second", Spec: "1080p", Milli: 6000}}}, 200)
+	quote = request("POST", "/admin/apps/a/features/video-quote/quote", map[string]any{"Kind": "video", "Input": 5, "Spec": "1080p"}, "", 200)
+	if quote["points"] != float64(30) || quote["currency"] != "creative" {
+		t.Fatalf("video quote: %v", quote)
+	}
+	save("/admin/apps/a/features/post", featureInput{Name: "Post", Price: 5, Limit: 1, Currency: "creative", DebitMode: "post"}, 200)
+	save("/admin/apps/a/routes/post", routeInput{Alias: "chat", Order: []string{"first"}}, 200)
+	save("/admin/apps/a/keys/"+keyID, keyInput{Name: "business", Features: []string{"explain", "post"}, Aliases: []string{"chat"}}, 200)
+	save("/admin/apps/a/log-policy", map[string]any{"Policy": LogPolicy{Mode: "off", Days: 7}, "Rules": []LogRule{{Feature: "explain", Alias: "chat", Policy: LogPolicy{Mode: "content", Days: 1}}}}, 200)
+	callAs("post-debt", "first", "debt", "post", "a", 200)
+	if replay := callAs("post-debt", "", "debt", "post", "a", 200); replay["replay"] != true {
+		t.Fatal("post debit replay was not deduplicated")
+	}
+	listed := request("GET", "/admin/apps/a/records/members?q=debt", nil, "", 200)["items"].([]map[string]any)
+	if len(listed) != 1 || listed[0]["currency"] != "creative" || listed[0]["balance"] != float64(-5) || listed[0]["lots"] != float64(0) {
+		t.Fatalf("debt-only wallet missing: %v", listed)
+	}
+	if trace = request("GET", "/admin/apps/a/requests/post-debt", nil, "", 200); trace["log"] != nil || len(trace["attempts"].([]any)) != 1 {
+		t.Fatal("logging disabled did not preserve exactly one accounting trace")
+	}
+	cookie = platformCookie
 
 	var raw []byte
 	check(pool.QueryRow(ctx, "select document from gateway_config").Scan(&raw))
@@ -196,6 +290,9 @@ func TestAdminHotConfiguration(t *testing.T) {
 		t.Fatal("persisted config not restored")
 	}
 	save("/admin/platform/apps/a", appInput{Name: "a", Daily: 100000, UserDaily: 100000, Limit: 4, UserLimit: 4, Grants: nil}, 200)
+	if len(s.state.Load().document.Apps["a"].LogRules) != 0 {
+		t.Fatal("revoking an alias left obsolete log rules")
+	}
 	r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"chat","messages":[{"role":"user","content":"x"}]}`))
 	r.Header.Set("Authorization", "Bearer "+key)
 	r.Header.Set("Idempotency-Key", "revoked")

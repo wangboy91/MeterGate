@@ -3,7 +3,9 @@ package main
 import (
 	"os"
 	"regexp"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -108,7 +110,36 @@ func (s *Server) configurationView(c *gin.Context) {
 		}
 		live := rt.providers[id]
 		supplier := rt.document.Suppliers[p.Supplier]
-		view := gin.H{"Name": p.Name, "Supplier": p.Supplier, "SupplierName": supplier.Name, "Model": p.Model, "Kind": p.Kind, "Protocol": p.Protocol, "Lane": p.Lane, "Disabled": p.Disabled || supplier.Disabled, "Available": live.secret != "" && !p.Disabled && !supplier.Disabled && p.Model != "REPLACE_WITH_ALLOWED_MODEL"}
+		reason := ""
+		switch {
+		case supplier.Disabled:
+			reason = "supplier_disabled"
+		case p.Disabled:
+			reason = "model_disabled"
+		case live.secret == "":
+			reason = "credential_missing"
+		case p.Model == "REPLACE_WITH_ALLOWED_MODEL":
+			reason = "placeholder_model"
+		default:
+			if until, ok := s.cooldown.Load(id); ok && time.Now().Before(until.(time.Time)) {
+				reason = "cooldown"
+			}
+		}
+		view := gin.H{"Name": p.Name, "Supplier": p.Supplier, "SupplierName": supplier.Name, "Model": p.Model, "Kind": p.Kind, "Protocol": p.Protocol, "Lane": p.Lane, "Disabled": p.Disabled || supplier.Disabled, "Available": reason == "", "UnavailableReason": reason}
+		voices := make([]string, 0, len(p.Voices))
+		for alias := range p.Voices {
+			voices = append(voices, alias)
+		}
+		sort.Strings(voices)
+		view["VoiceAliases"] = voices
+		view["Sizes"] = p.Sizes
+		view["Resolutions"] = p.Resolutions
+		view["Aspects"] = p.Aspects
+		view["Formats"] = p.Formats
+		view["Durations"] = p.Durations
+		view["MaxCount"] = p.MaxCount
+		view["ReferenceImages"] = p.ReferenceImages
+		view["AudioControl"] = p.AudioControl
 		if a.Role == "platform" {
 			view["Disabled"] = p.Disabled
 			view["Path"] = p.Path
@@ -118,14 +149,6 @@ func (s *Server) configurationView(c *gin.Context) {
 			if p.CostUnit == "" {
 				view["CostUnit"] = "units"
 			}
-			view["Sizes"] = p.Sizes
-			view["Resolutions"] = p.Resolutions
-			view["Aspects"] = p.Aspects
-			view["Formats"] = p.Formats
-			view["Durations"] = p.Durations
-			view["MaxCount"] = p.MaxCount
-			view["ReferenceImages"] = p.ReferenceImages
-			view["AudioControl"] = p.AudioControl
 			view["Input"] = p.Input
 			view["Output"] = p.Output
 			view["Cap"] = p.Cap
@@ -238,6 +261,13 @@ func (s *Server) platformSave(c *gin.Context) {
 				}
 				old.Features[code] = f
 			}
+			var rules []LogRule
+			for _, rule := range old.LogRules {
+				if has(v.Grants, rule.Alias) {
+					rules = append(rules, rule)
+				}
+			}
+			old.LogRules = rules
 			// Keep explicit key restrictions on revoked aliases, so removing the last
 			// restriction can never unintentionally turn a restricted key into all-access.
 			doc.Apps[id] = old

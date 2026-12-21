@@ -8,13 +8,14 @@
 psql "$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 -f db/001.sql
 psql "$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 -f db/002.sql
 psql "$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 -f db/003.sql
+psql "$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 -f db/004.sql
 npm ci --prefix web --ignore-scripts
 npm run build --prefix web
 CGO_ENABLED=0 go build -tags nomsgpack,console -o metergate .
 cp config.example.json config.json
 ```
 
-新库按顺序执行 001.sql、002.sql、003.sql。已有后台版本的库只执行 003.sql，第一版账本需补 002.sql 和 003.sql。001.sql 重复执行会报错。迁移都带事务。由 DBA 向运行角色授予目标 schema 的 USAGE、表的 SELECT/INSERT/UPDATE/DELETE 和序列 USAGE，禁止授予建库权限。升级前备份，逐个审核编号迁移。回滚优先切回兼容二进制，禁止重建账本。当前没有自动迁移器。
+新库按顺序执行 001.sql 至 004.sql。v0.3 已迁移的库只需执行 004.sql，其他旧库按版本补齐缺失的迁移。001.sql 重复执行会报错。迁移都带事务。由 DBA 向运行角色授予目标 schema 的 USAGE、表的 SELECT/INSERT/UPDATE/DELETE 和序列 USAGE，禁止授予建库权限。升级前备份，逐个审核编号迁移。回滚优先切回兼容二进制，禁止重建账本。当前没有自动迁移器。
 
 配置文件只放环境变量名。运行账号注入以下变量并从配置所在目录运行 `./metergate`。
 

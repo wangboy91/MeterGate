@@ -25,6 +25,7 @@
 | PUT | /admin/platform/aliases/{id} | Name、Kind、Models、Disabled |
 | PUT | /admin/platform/apps/{id} | Name、Daily、UserDaily、Limit、UserLimit、Grants、NativeSuppliers、AssetHosts、Disabled |
 | PUT | /admin/apps/{app}/features/{id} | Name、Price、PerK、Currency、DebitMode、Rates、Order、Required、Limit、Disabled。平台还管理 Lane、Daily |
+| POST | /admin/apps/{app}/features/{id}/quote | Kind、Spec、Input、Output、Cached，使用当前计价规则试算积分和配置版本，不产生请求或扣减 |
 | PUT | /admin/apps/{app}/routes/{id} | Alias、Order、Remove。id 为功能编码，Order 为当前别名候选上游 ID 的顺序 |
 | POST | /admin/apps/{app}/keys | Name、Finance、Native、Disabled、Features、Aliases。仅创建时返回 token |
 | PUT | /admin/apps/{app}/keys/{id} | 更新名称、权限范围或启停。用途固定 |
@@ -39,7 +40,7 @@
 2. 新增上游模型，选择 openai-chat、路径 /v1/chat/completions 和实际厂商模型 ID。
 3. 创建公开别名并绑定一个或多个同类型模型，授权应用。
 4. 应用创建功能，进入功能路由启用该别名并配置调用顺序，创建应用 Key。
-5. 下游继续使用已有的应用 Key、功能编码和别名。后台发布排序、启停或授权时立即生效。新绑定会加入适用通道的候选末尾。移除授权或绑定会同步排除候选。
+5. 下游继续使用已有的应用 Key、功能编码和别名。后台发布排序、启停或授权时立即生效。新绑定会加入适用通道的候选末尾。移除授权或绑定会同步排除候选。功能路由页提供调用参数、实际测试调用和最近调用，测试需要该应用有效的调用 Key 与外部用户 ID，按当前功能正常计费。可附加 `X-MeterGate-Application` 请求头约束 Key 必须属于当前应用。
 6. 当前适配器覆盖四种文本协议及 SSE、火山与阿里的生图、视频及语音，支持开放模型别名和受授权原生媒体代理。真实厂商的具体参数和规格须逐个联调。
 
 ## 运营查询
@@ -48,7 +49,8 @@
 | --- | --- | --- |
 | GET | /admin/overview | 平台应用汇总、调用、待核对及估算成本 |
 | GET | /admin/activity | 操作审计，应用管理员仅自己的事件 |
-| GET | /admin/apps/{app}/records/{kind}?q= | orders、requests、attempts、tasks、members、logs 查询，最多 100 条。q 精确匹配相应编号 |
+| GET | /admin/apps/{app}/records/{kind}?q=&offset=0 | orders、requests、attempts、tasks、members、logs 每页最多 100 条，q 精确匹配相应编号。requests 额外支持 feature、alias 组合筛选 |
+| GET | /admin/apps/{app}/requests/{id} | 请求、应用 Key 编号、配置和计价快照、每次上游尝试、积分流水，日志正文在启用且未过期时返回 |
 | GET | /admin/apps/{app}/wallet/{member} | 钱包、批次及流水，支持 before 游标 |
 | POST | /admin/apps/{app}/wallet/{member}/{action} | grants、refunds、reversals、settlements。使用 Idempotency-Key。Amount 为整数积分，字段 Currency、Amount、ExpiresAt、Reference |
 | GET | /admin/apps/{app}/orders/{id} | 订单及子请求详情 |
@@ -60,4 +62,4 @@
 | GET | /admin/apps/{app}/logs/{id} | 仅授权且未过期的日志正文与模式 |
 | GET | /v1/models | 应用调用 Key 查询获准的公开别名，可使用 X-Feature-Code 进一步筛选 |
 
-应用管理员在调用尝试或用量页面只能查看本应用，成本与预算占用仅返回给平台管理员。正文日志默认仅统计，启用内容后单段截取 8 KiB，保留期默认 7 天。原始音频、凭证及认证头不进入日志。
+应用管理员在调用尝试或用量页面只能查看本应用，成本与预算占用仅返回给平台管理员。正文日志默认仅统计，启用内容后单段截取 8 KiB，保留期默认 7 天。原始音频、凭证及认证头不进入日志。即使日志关闭或过期，账务和每次尝试仍可以通过调用详情追溯。既有历史记录在升级 004.sql 后可能没有调用 Key 编号，新的请求会记录非秘密编号。

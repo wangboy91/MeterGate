@@ -371,6 +371,9 @@ func (r *request) execute(f Feature, b billing, routes []string, async bool) any
 			}
 		})
 		if r.nativeBody != nil && len(res.raw) > 0 && r.c != nil {
+			if !res.pending && json.Valid(res.raw) {
+				r.captureLog(str(r.body["model"]), json.RawMessage(res.raw), true)
+			}
 			if billingState != "" {
 				r.c.Header("X-MeterGate-Billing-State", billingState)
 			}

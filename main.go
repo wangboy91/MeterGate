@@ -157,6 +157,8 @@ func (s *Server) router() *gin.Engine {
 			snapshot := s.state.Load()
 			who, found := snapshot.keys[sha256.Sum256([]byte(auth))]
 			require(ok && found && who.finance == fin, 403, "forbidden")
+			expectedApp := c.GetHeader("X-MeterGate-Application")
+			require(expectedApp == "" || expectedApp == who.app, 403, "application_denied")
 			c.Header("Cache-Control", "no-store")
 			r := &request{Server: s, configuration: snapshot, caller: who, c: c, app: who.app, user: c.GetHeader("X-External-User-Id"), id: c.GetHeader("Idempotency-Key"), feature: c.GetHeader("X-Feature-Code")}
 			require(valid.MatchString(r.user), 400, "invalid_member")

@@ -20,7 +20,7 @@ func (u *unit) create(kind, parent string, price int64, extra ...string) gin.H {
 	if e != pgx.ErrNoRows {
 		check(e)
 	}
-	u.exec("insert into operations(app,id,member,feature,kind,digest,state,parent,points) values($1,$2,$3,$4,$5,$6,'held',$7,$8)", u.app, u.id, u.user, u.feature, kind, digest, parent, price)
+	u.exec("insert into operations(app,id,member,feature,kind,digest,state,parent,points,access_key_id) values($1,$2,$3,$4,$5,$6,'held',$7,$8,$9)", u.app, u.id, u.user, u.feature, kind, digest, parent, price, u.caller.keyID)
 	return nil
 }
 func (u *unit) mark(id, state string, n int64) {

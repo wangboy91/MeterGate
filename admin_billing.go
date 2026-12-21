@@ -1,8 +1,51 @@
 package main
 
 import (
+	"strings"
+
 	"github.com/gin-gonic/gin"
 )
+
+// Quote uses the same rate table and rounding as settlement without creating a charge.
+func (s *Server) adminQuote(c *gin.Context) {
+	app, id := c.Param("app"), c.Param("id")
+	currentAdmin(c).access(app)
+	rt := s.state.Load()
+	f, ok := rt.apps[app].Features[id]
+	require(ok, 404, "unknown_feature")
+	var in struct {
+		Kind, Spec            string
+		Input, Output, Cached int64
+	}
+	adminBody(c, &in)
+	require(has([]string{"chat", "image", "video", "speech", "transcriptions", "business_event"}, in.Kind) && len(in.Spec) <= 40 && in.Input >= 0 && in.Input <= 1e9 && in.Output >= 0 && in.Output <= 1e9 && in.Cached >= 0 && in.Cached <= in.Input, 400, "invalid_quantity")
+	b := billFor(f)
+	milli := int64(0)
+	if in.Kind == "business_event" {
+		require(b.Order && in.Input > 0 && valid.MatchString(in.Spec), 400, "business_item_denied")
+		found := false
+		for _, rate := range b.Rates {
+			if rate.Metric == "business_event" && rate.Spec == in.Spec {
+				milli, found = rate.Milli*in.Input, true
+				break
+			}
+		}
+		require(found && milli <= 1e12, 400, "missing_rate")
+	} else {
+		if in.Kind == "image" || in.Kind == "video" {
+			in.Spec = strings.ToLower(in.Spec)
+		}
+		b.validateSpec(in.Kind, in.Spec)
+		var known bool
+		milli, known = b.amount(in.Kind, in.Spec, result{input: in.Input, output: in.Output, cached: in.Cached, known: true})
+		require(known, 400, "missing_rate")
+	}
+	points := ceilPoints(milli)
+	if b.Order && !b.variable() {
+		points = b.Price
+	}
+	c.JSON(200, gin.H{"currency": b.Currency, "mode": b.Mode, "order": b.Order, "budget": b.Price, "usage_milli": milli, "points": points, "revision": rt.revision})
+}
 
 func (s *Server) savePointType(c *gin.Context) {
 	a := currentAdmin(c)

@@ -159,6 +159,7 @@ type Operation struct {
 	Due            pgtype.Int8        `json:"due"`
 	Alias          string             `json:"alias"`
 	ConfigRevision pgtype.Int8        `json:"config_revision"`
+	AccessKeyID    string             `json:"access_key_id"`
 }
 
 type RequestLog struct {

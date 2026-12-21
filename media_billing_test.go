@@ -33,7 +33,7 @@ func TestMediaBillingCycle(t *testing.T) {
 	exec := func(sql string) { _, e := pool.Exec(ctx, sql); check(e) }
 	exec("create schema " + schema)
 	defer exec("drop schema " + schema + " cascade")
-	for _, file := range []string{"db/001.sql", "db/002.sql", "db/003.sql"} {
+	for _, file := range []string{"db/001.sql", "db/002.sql", "db/003.sql", "db/004.sql"} {
 		raw, e := os.ReadFile(file)
 		check(e)
 		exec(string(raw))
