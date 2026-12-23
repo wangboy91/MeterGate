@@ -43,6 +43,12 @@
 5. 下游继续使用已有的应用 Key、功能编码和别名。后台发布排序、启停或授权时立即生效。新绑定会加入适用通道的候选末尾。移除授权或绑定会同步排除候选。功能路由页提供调用参数、实际测试调用和最近调用，测试需要该应用有效的调用 Key 与外部用户 ID，按当前功能正常计费。文本测试可选择流式输出和最大输出 Token，逐段显示内容及最终用量、积分结算；流式响应中断后可从调用详情核对状态。可附加 `X-MeterGate-Application` 请求头约束 Key 必须属于当前应用。
 6. 当前适配器覆盖四种文本协议及 SSE、火山与阿里的生图、视频及语音，支持开放模型别名和受授权原生媒体代理。真实厂商的具体参数和规格须逐个联调。
 
+### 火山方舟 Agent Plan 订阅通道
+
+Agent Plan 使用专属 Key，OpenAI Chat 兼容 Base URL 为 `https://ark.cn-beijing.volces.com/api/plan/v3`，模型请求路径为 `/chat/completions`。将该连接登记为独立供应商，模型通道使用 `pass`。同一个公开模型别名可同时绑定订阅与按量付费候选，应用功能只会选择平台授权通道的候选。
+
+套餐用量由火山方舟按 AFP 计量。当前网关记录实际 Token 和业务积分，套餐余额、到期及 AFP 账单以供应商为准。需要限定在套餐内时，应在火山方舟控制台关闭模型超额后付费。参考 [Agent Plan 接入文档](https://docs.volcengine.com/docs/ark/agent-plan-personal-other-tools?lang=zh) 与 [套餐超额后付费规则](https://docs.volcengine.com/docs/ark/agent-plan-personal-over-quota-postpaid-rules?lang=en)。
+
 ## 运营查询
 
 | 方法 | 路径 | 用途 |
