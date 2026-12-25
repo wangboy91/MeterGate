@@ -1,0 +1,286 @@
+{
+  "Apps": {
+    "demo": {
+      "KeyEnv": "MG_CALL",
+      "Daily": 1000000,
+      "UserDaily": 500000,
+      "Limit": 4,
+      "UserLimit": 2,
+      "Features": {
+        "explain": {
+          "Daily": 500000,
+          "Limit": 2,
+          "Lane": "free",
+          "Routes": {
+            "assistant": [
+              "gateway"
+            ]
+          }
+        },
+        "practice": {
+          "Daily": 500000,
+          "Limit": 2,
+          "Lane": "free",
+          "Routes": {
+            "assistant": [
+              "gateway"
+            ]
+          }
+        },
+        "speech": {
+          "Daily": 500000,
+          "Limit": 2,
+          "Lane": "free",
+          "Routes": {
+            "voice": [
+              "tts"
+            ]
+          }
+        },
+        "feedback": {
+          "Daily": 500000,
+          "Limit": 2,
+          "Lane": "free",
+          "Routes": {
+            "assistant": [
+              "gateway"
+            ],
+            "listen": [
+              "stt"
+            ]
+          }
+        },
+        "illustration": {
+          "Name": "图片生成",
+          "Daily": 500000,
+          "Limit": 2,
+          "Lane": "paid",
+          "Routes": {
+            "image-default": [
+              "volc-image",
+              "ali-image"
+            ]
+          }
+        },
+        "video": {
+          "Name": "视频生成",
+          "Daily": 500000,
+          "Limit": 2,
+          "Lane": "paid",
+          "Routes": {
+            "video-default": [
+              "volc-video",
+              "ali-video"
+            ]
+          }
+        },
+        "voice-vendors": {
+          "Name": "语音合成",
+          "Daily": 500000,
+          "Limit": 2,
+          "Lane": "paid",
+          "Routes": {
+            "voice-default": [
+              "volc-tts",
+              "ali-tts"
+            ]
+          }
+        }
+      },
+      "NativeSuppliers": []
+    }
+  },
+  "Providers": {
+    "gateway": {
+      "URL": "https://ai-gateway.vercel.sh/v1/chat/completions",
+      "KeyEnv": "MG_UPSTREAM",
+      "Model": "REPLACE_WITH_ALLOWED_MODEL",
+      "Lane": "free",
+      "Kind": "chat",
+      "Cap": 10000,
+      "Input": 0,
+      "Output": 0
+    },
+    "tts": {
+      "URL": "https://audio.example.invalid/v1/audio/speech",
+      "KeyEnv": "MG_AUDIO",
+      "Model": "REPLACE_WITH_ALLOWED_MODEL",
+      "Lane": "free",
+      "Kind": "speech",
+      "Cap": 10000,
+      "Input": 0,
+      "Output": 0,
+      "Voices": {
+        "narrator": "example"
+      }
+    },
+    "stt": {
+      "URL": "https://audio.example.invalid/v1/audio/transcriptions",
+      "KeyEnv": "MG_AUDIO",
+      "Model": "REPLACE_WITH_ALLOWED_MODEL",
+      "Lane": "free",
+      "Kind": "transcriptions",
+      "Cap": 10000,
+      "Input": 0,
+      "Output": 0,
+      "Voices": {}
+    },
+    "volc-image": {
+      "Name": "volc-image（待配置）",
+      "Supplier": "volc-ark",
+      "Model": "REPLACE_WITH_ALLOWED_MODEL",
+      "Kind": "image",
+      "Protocol": "volc-image",
+      "Path": "/api/v3/images/generations",
+      "Lane": "paid",
+      "Cap": 100000,
+      "Input": 100,
+      "Output": 100,
+      "Disabled": true,
+      "Sizes": [
+        "1024x1024",
+        "2048x2048"
+      ],
+      "Formats": [
+        "auto"
+      ],
+      "MaxCount": 1,
+      "ReferenceImages": true
+    },
+    "ali-image": {
+      "Name": "ali-image（待配置）",
+      "Supplier": "ali-model-studio",
+      "Model": "REPLACE_WITH_ALLOWED_MODEL",
+      "Kind": "image",
+      "Protocol": "ali-image",
+      "Path": "/api/v1/services/aigc/text2image/image-synthesis",
+      "Lane": "paid",
+      "Cap": 100000,
+      "Input": 100,
+      "Output": 100,
+      "Disabled": true,
+      "QueryPath": "/api/v1/tasks/{task_id}",
+      "Sizes": [
+        "1024x1024",
+        "2048x2048"
+      ],
+      "Formats": [
+        "auto"
+      ],
+      "MaxCount": 2
+    },
+    "volc-video": {
+      "Name": "volc-video（待配置）",
+      "Supplier": "volc-ark",
+      "Model": "REPLACE_WITH_ALLOWED_MODEL",
+      "Kind": "video",
+      "Protocol": "volc-video",
+      "Path": "/api/v3/contents/generations/tasks",
+      "Lane": "paid",
+      "Cap": 100000,
+      "Input": 100,
+      "Output": 100,
+      "Disabled": true,
+      "QueryPath": "/api/v3/contents/generations/tasks/{task_id}",
+      "Durations": [
+        5,
+        10
+      ],
+      "Resolutions": [
+        "720p",
+        "1080p"
+      ],
+      "Aspects": [
+        "16:9",
+        "9:16"
+      ],
+      "ReferenceImages": true,
+      "AudioControl": true,
+      "CostUnit": "tokens"
+    },
+    "ali-video": {
+      "Name": "ali-video（待配置）",
+      "Supplier": "ali-model-studio",
+      "Model": "REPLACE_WITH_ALLOWED_MODEL",
+      "Kind": "video",
+      "Protocol": "ali-video",
+      "Path": "/api/v1/services/aigc/video-generation/video-synthesis",
+      "Lane": "paid",
+      "Cap": 100000,
+      "Input": 100,
+      "Output": 100,
+      "Disabled": true,
+      "QueryPath": "/api/v1/tasks/{task_id}",
+      "Durations": [
+        5,
+        10
+      ],
+      "Resolutions": [
+        "720p",
+        "1080p"
+      ],
+      "Aspects": [
+        "16:9",
+        "9:16"
+      ]
+    },
+    "volc-tts": {
+      "Name": "volc-speech（待配置）",
+      "Supplier": "volc-voice",
+      "Model": "REPLACE_WITH_ALLOWED_MODEL",
+      "Kind": "speech",
+      "Protocol": "volc-speech",
+      "Path": "/api/v3/tts/unidirectional",
+      "Lane": "paid",
+      "Cap": 100000,
+      "Input": 100,
+      "Output": 100,
+      "Disabled": true,
+      "ResourceID": "REPLACE_WITH_RESOURCE_ID",
+      "Voices": {
+        "narrator": "REPLACE_WITH_SPEAKER"
+      },
+      "Formats": [
+        "mp3",
+        "wav",
+        "pcm"
+      ]
+    },
+    "ali-tts": {
+      "Name": "ali-speech（待配置）",
+      "Supplier": "ali-model-studio",
+      "Model": "REPLACE_WITH_ALLOWED_MODEL",
+      "Kind": "speech",
+      "Protocol": "ali-speech",
+      "Path": "/api/v1/services/aigc/multimodal-generation/generation",
+      "Lane": "paid",
+      "Cap": 100000,
+      "Input": 100,
+      "Output": 100,
+      "Disabled": true,
+      "Voices": {
+        "narrator": "REPLACE_WITH_VOICE"
+      },
+      "Formats": [
+        "wav"
+      ]
+    }
+  },
+  "Suppliers": {
+    "volc-ark": {
+      "Name": "火山方舟（示例）",
+      "BaseURL": "https://ark.cn-beijing.volces.com",
+      "KeyEnv": "MG_PROVIDER_VOLC_ARK"
+    },
+    "volc-voice": {
+      "Name": "豆包语音（示例）",
+      "BaseURL": "https://openspeech.bytedance.com",
+      "KeyEnv": "MG_PROVIDER_VOLC_VOICE"
+    },
+    "ali-model-studio": {
+      "Name": "阿里百炼（示例）",
+      "BaseURL": "https://dashscope.aliyuncs.com",
+      "KeyEnv": "MG_PROVIDER_ALI"
+    }
+  }
+}
