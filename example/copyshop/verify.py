@@ -25,8 +25,9 @@ def verify():
     assert [(x["state"], x["due"]) for x in orders] == [("cancelled",0), ("settled",43)]
     ledger = call(POINTS, prefix+"movements"+suffix)[::-1]
     print("Points", [(m["action"],m["delta"],m["available"]) for m in ledger])
-    assert [m["delta"] for m in ledger] == [100,20,-60,0,0,17,-60,60]
+    assert [m["delta"] for m in ledger] == [100,20,-60,17,-60,60]
     assert [m["available"] for m in r["events"]] == [0,100,120,60,60,77,17,17,77,77]
+    assert len(r["orders"][0]["items"]) == 2
     assert r["orders"][1]["id"] == orders[0]["id"]
     print("PASS", r["id"], "net points", r["spent"], "released", r["released"])
 

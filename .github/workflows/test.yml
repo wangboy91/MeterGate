@@ -44,3 +44,6 @@ jobs:
           go vet ./...
           go test -race -count=1 ./...
           CGO_ENABLED=0 go build -o pointdesk ./backend
+      - name: Verify interrupted business orders
+        working-directory: example/copyshop
+        run: python3 -m unittest -v test_recovery

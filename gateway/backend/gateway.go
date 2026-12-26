@@ -5,12 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"github.com/gin-gonic/gin"
-	"github.com/jackc/pgx/v5"
 	"io"
 	"log"
 	"net/http"
 	"time"
+
+	"github.com/gin-gonic/gin"
 )
 
 func within(current, extra, limit int64) bool { return limit > 0 && current <= limit-extra }
@@ -40,21 +40,21 @@ func (r *request) plan() Feature {
 	return f
 }
 
-// createRequest is called under the application lock. The same external
-// request ID cannot be reused with different content or a different member.
+// The unique index arbitrates concurrent calls, including close-before-send.
 func (u *unit) createRequest(alias, kind string) gin.H {
 	digest := fmt.Sprintf("%x", sha256.Sum256(encoded([]any{u.user, u.feature, alias, kind, u.protocol, u.nativeBody != nil, u.body})))
-	var old, state string
-	err := u.row("select digest,state from requests where app=$1 and id=$2", u.app, u.id).Scan(&old, &state)
-	if err == nil {
+	tag, e := u.Exec(u.ctx, `insert into requests(app,id,member,feature,alias,modality,digest,state,access_key_id,config_revision,access_mode,session_hash,affinity_hit,token_reserve,execution_node)
+ values($1,$2,$3,$4,$5,$6,$7,'running',$8,$9,$10,$11,$12,$13,$14) on conflict(app,id) do nothing`, u.app, u.id, u.user, u.feature, alias, kind, digest, u.caller.keyID, u.configuration.revision, u.caller.accessMode(), u.sessionHash, u.pinned != "", u.reserveTokens, u.textNode)
+	check(e)
+	if tag.RowsAffected() == 0 {
+		var old, state string
+		check(u.row("select digest,state from requests where app=$1 and id=$2", u.app, u.id).Scan(&old, &state))
 		require(old == digest, 409, "id_conflict")
 		return gin.H{"id": u.id, "state": state, "replay": true}
 	}
-	if err != pgx.ErrNoRows {
-		check(err)
-	}
-	u.exec(`insert into requests(app,id,member,feature,alias,modality,digest,state,access_key_id,config_revision,access_mode,session_hash,affinity_hit,token_reserve,execution_node)
- values($1,$2,$3,$4,$5,$6,$7,'running',$8,$9,$10,$11,$12,$13,$14)`, u.app, u.id, u.user, u.feature, alias, kind, digest, u.caller.keyID, u.configuration.revision, u.caller.accessMode(), u.sessionHash, u.pinned != "", u.reserveTokens, u.textNode)
+	// Acquire only after the potentially expensive hash and duplicate check.
+	// The next READ COMMITTED statement sees preceding nodes' reservations.
+	u.lockBudget()
 	return nil
 }
 
@@ -180,7 +180,7 @@ func (r *request) dispatch(f Feature, alias, kind string, async bool) any {
 		routes = routes[:2]
 	}
 	var replay gin.H
-	r.atomic(func(u *unit) {
+	r.start(func(u *unit) {
 		if replay = u.createRequest(alias, kind); replay != nil {
 			return
 		}
@@ -275,9 +275,7 @@ func (r *request) recordAttempt(u *unit, p Provider, n int, res result, rejected
 		usage = map[string]int64{}
 	}
 	u.exec("update attempts set status=$4,input_units=$5,output_units=$6,cached_units=$7,cost=$8,provider_usage=$9,cache_write=$10 where app=$1 and id=$2 and n=$3", r.app, r.id, n, res.status, in, out, cached, cost, encoded(usage), res.written)
-	if r.firstMS != nil {
-		u.exec("update requests set first_ms=$3 where app=$1 and id=$2", r.app, r.id, *r.firstMS)
-	}
+
 }
 
 // Execution and upstream usage are independent. A successful response can
@@ -294,7 +292,9 @@ func (u *unit) finishRequest(res result, failed bool) string {
 	case res.known:
 		state = "failed"
 	}
-	u.exec("update requests set state=$3 where app=$1 and id=$2", u.app, u.id, state)
+	tag, err := u.Exec(u.ctx, "update requests set state=$3,first_ms=coalesce($4,first_ms) where app=$1 and id=$2 and state='running'", u.app, u.id, state, u.firstMS)
+	check(err)
+	require(tag.RowsAffected() == 1, 409, "request_not_running")
 	return state
 }
 
@@ -316,30 +316,41 @@ func (r *request) execute(f Feature, routes []string, async bool) any {
 		if !retry || res.pending {
 			r.freeMedia()
 		}
-		r.atomic(func(u *unit) {
-			r.recordAttempt(u, p, i+1, res, rejected)
-			if r.nativeBody != nil && json.Valid(res.raw) {
-				u.exec("update media_jobs set native_result=$3 where app=$1 and id=$2", r.app, r.id, res.raw)
-			}
-			if res.pending {
-				u.acceptMediaJob(p, id, res.vendorID)
-				return
-			}
-			if retry {
-				next := routes[i+1]
-				retry = u.reserve(f, r.configuration.providers[next], next, i+2)
-				if retry {
-					if async {
-						u.updateMediaProvider(next)
-					}
+		// Only bypass the application mutex if no budget or token check
+		// can become less conservative. The trigger applies cost deltas in
+		// the same transaction as the state transition, just before commit.
+		cost, _ := estimateCost(p, res, rejected).(int64)
+		if p.Kind == "chat" && !retry && !res.pending && cost <= p.Cap && r.caller.DailyTokens == 0 {
+			r.transaction(func(u *unit) {
+				u.finishRequest(res, rejected)
+				r.recordAttempt(u, p, i+1, res, rejected)
+			})
+		} else {
+			r.atomic(func(u *unit) {
+				r.recordAttempt(u, p, i+1, res, rejected)
+				if r.nativeBody != nil && json.Valid(res.raw) {
+					u.exec("update media_jobs set native_result=$3 where app=$1 and id=$2", r.app, r.id, res.raw)
+				}
+				if res.pending {
+					u.acceptMediaJob(p, id, res.vendorID)
 					return
 				}
-			}
-			state := u.finishRequest(res, rejected)
-			if async {
-				u.finishMediaJob(state, res)
-			}
-		})
+				if retry {
+					next := routes[i+1]
+					retry = u.reserve(f, r.configuration.providers[next], next, i+2)
+					if retry {
+						if async {
+							u.updateMediaProvider(next)
+						}
+						return
+					}
+				}
+				state := u.finishRequest(res, rejected)
+				if async {
+					u.finishMediaJob(state, res)
+				}
+			})
+		}
 		if r.nativeBody != nil && len(res.raw) > 0 && r.c != nil {
 			if !res.pending && json.Valid(res.raw) {
 				r.captureLog(str(r.body["model"]), json.RawMessage(res.raw), true)

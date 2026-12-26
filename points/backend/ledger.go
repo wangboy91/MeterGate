@@ -6,6 +6,11 @@ import (
 
 const limit int64 = 1_000_000_000
 
+type usageItem struct {
+	ID       string `json:"id"`
+	Metric   string `json:"metric"`
+	Quantity int64  `json:"quantity"`
+}
 type command struct {
 	Required []string         `json:"required"`
 	ID       string           `json:"id"`
@@ -28,6 +33,7 @@ type command struct {
 	Credit   int64            `json:"credit_limit"`
 	Disabled bool             `json:"disabled"`
 	Scope    string           `json:"scope"`
+	Items    []usageItem      `json:"items,omitempty"`
 }
 
 func positive(n int64) int64 {
@@ -192,6 +198,7 @@ func (u *unit) itemTotal(orderID string) int64 {
 func (u *unit) apply(action string, v command) M {
 	o := order{Member: v.Member, Currency: v.Currency, Mode: v.Mode, ID: v.ID, Plan: v.Plan}
 	amount := v.Amount
+	must(v.Items == nil || (action == "settle" && len(v.Items) > 0 && len(v.Items) <= 60), 400, "仅结算可附带 1 至 60 条用量")
 	switch action {
 	case "grant", "open", "charge":
 		id(o.ID)
@@ -266,6 +273,22 @@ func (u *unit) apply(action string, v command) M {
 		must(amount <= o.Budget, 409, "超出预算，请先追加")
 	case "settle":
 		must(o.State == "open" || o.State == "pending", 409, "订单已完成或已取消")
+		if len(v.Items) > 0 {
+			must(o.State == "open" && o.Plan != "" && !disabled, 409, "仅有效的按量预留单可以登记用量")
+			_, rates := u.price(o)
+			ids, metrics := []string{}, []string{}
+			quantities, prices := []int64{}, []int64{}
+			for _, it := range v.Items {
+				rate, ok := rates[id(it.Metric)]
+				must(ok, 400, "方案未配置此项目")
+				ids = append(ids, id(it.ID))
+				metrics = append(metrics, it.Metric)
+				quantities = append(quantities, positive(it.Quantity))
+				prices = append(prices, rate)
+			}
+			u.exec(`insert into items(app,order_id,id,metric,quantity,rate)
+                select $1,$2,i,m,q,p from unnest($3::text[],$4::text[],$5::bigint[],$6::bigint[]) t(i,m,q,p) order by i`, u.app, o.ID, ids, metrics, quantities, prices)
+		}
 		if o.State == "pending" {
 			must(amount == 0 || amount == o.Due, 409, "已确认的应扣金额不可更改")
 			amount = o.Due
@@ -277,6 +300,7 @@ func (u *unit) apply(action string, v command) M {
                     (select 1 from items i where i.app=p.app and i.order_id=$4 and i.metric=r.metric)`, u.app, o.Plan, o.Version, o.ID)
 				must(missing == 0, 409, "订单尚有必填的计价项目未登记")
 				fixed = u.itemTotal(o.ID)
+				must(fixed <= o.Budget, 409, "超出预算，请先追加")
 			}
 			must(amount == 0 || amount == fixed, 409, "应扣金额与原方案不符")
 			amount = fixed

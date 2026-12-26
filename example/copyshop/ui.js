@@ -20,7 +20,7 @@ function render() {
   const done = r.phase === 'done'
   const events = r.events || []
   $('run').disabled = running
-  $('run').querySelector('span').textContent = running ? '正在运行…' : r.id ? '换新会员再跑一遍' : '运行完整流程'
+  $('run').querySelector('span').textContent = running ? '正在运行…' : r.phase==='review' && r.model_steps ? '核对原订单' : r.id ? '换新会员再跑一遍' : '运行完整流程'
   $('error').hidden = !r.error
   $('error').textContent = r.error || ''
   $('member').textContent = r.member || '新会员'
@@ -30,7 +30,7 @@ function render() {
     r.lots.map(l => (l.source==='gift'?'赠送':'充值')+'剩余 '+l.remaining+' 分').join('　·　') :
     '首充 10 元得 100 分，额外赠送 20 分。'
   pill('phase', done ? '已对平 · 10 / 10' : running ? '运行中 · '+events.length+' / 10' :
-       r.error ? '待核对' : '准备就绪', done ? 'ok' : r.error ? 'wait' : '')
+       r.phase==='cancelled' ? '已取消' : r.error ? '待核对' : '准备就绪', done ? 'ok' : r.error ? 'wait' : '')
   pill('first', r.spent ? '已结算' : r.output ? '已生成' : '待生成', r.spent ? 'ok' : '')
   $('copy').textContent = r.output || '模型返回的文案会展示在这里。'
   let calc = '预留 60 分，按实际输入和输出 Token 结算。'
@@ -43,7 +43,7 @@ function render() {
                  '实扣 '+o.due+' 分')
   }
   $('calc').innerHTML = calc
-  $('failed').innerHTML = r.released ?
+  $('failed').innerHTML = r.released && r.phase!=='cancelled' ?
     '<div class="row"><h2>第二单 · 模型拒绝</h2><span class="pill ok">已退回 '+num(r.released)+' 分</span></div>'+
     '<p>失败单已取消，预留全部释放，本单未扣积分。</p>' : ''
   $('events').innerHTML = steps.map((label,i) => {

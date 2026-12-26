@@ -15,8 +15,11 @@ import (
 )
 
 type Server struct {
-	sessions sessionCache
-	textNode string
+	admissions [128]chan struct{}
+	writers    chan struct{}
+	logQueue   chan logEntry
+	sessions   sessionCache
+	textNode   string
 	Config
 	pool        *pgxpool.Pool
 	state       atomic.Pointer[runtimeConfig]
@@ -80,6 +83,10 @@ func (s *Server) router() *gin.Engine {
 	if s.state.Load() == nil {
 		s.loadConfiguration()
 	}
+	for i := range s.admissions {
+		s.admissions[i] = make(chan struct{}, 1)
+	}
+	s.writers = make(chan struct{}, max(1, int(s.pool.Config().MaxConns)-2))
 	s.loginSlots = make(chan struct{}, 1)
 	s.media = make(chan struct{}, 1)
 	s.slots = make(chan struct{}, envLimit("MG_TEXT_SLOTS", 8, 1, 4096))
@@ -138,6 +145,8 @@ func (s *Server) router() *gin.Engine {
 	for _, path := range []string{"/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1beta/models/:action", "/v1/models/:action"} {
 		g.POST(path, handle((*request).call))
 	}
+	g.GET("/v1/requests/:id", handle((*request).status))
+	g.POST("/v1/requests/:id/close", handle((*request).status))
 	if s.textNode != "" {
 		return g
 	}

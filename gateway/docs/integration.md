@@ -42,6 +42,23 @@ curl -sS "$base/v1/chat/completions" "${headers[@]}" \
 - 流式请求加 `"stream":true`，Gemini 用 `:streamGenerateContent`。先检查 Content-Type，再按 SSE 事件边界解析。普通 Chat 以 `[DONE]` 为结束，其他协议使用自己的结束事件。最终用量只登记一次。缺少结束事件或用量需核对。客户端断开不表示上游没有执行。
 - 已登记的生成请求重放可能返回 HTTP 200 和 `{"id":"A-42","state":"succeeded","replay":true}`，即使原来是流式请求也应能处理 JSON。重放不返回原文。第一次响应应由业务持久保存。只有同一请求号和相同身份、功能、模型及请求内容才可重放，重放仍需通过当前鉴权。
 
+## 文本请求核实与关闭
+
+仅支持可信服务端应用 Key。使用原应用、原密钥、原会员、原功能。智能体和用户 JWT 无此权限。在主节点和文本节点均可用。若接入代理，确认两个路径都能路由。以下 Bash 片段复用前文 headers。
+
+```sh
+curl -sS "$base/v1/requests/A-42" "${headers[@]}"
+# 仅当明确放弃迟到的生成时使用。必须沿用原生成请求的编号与别名。
+curl -sS -X POST "$base/v1/requests/A-42/close" "${headers[@]}" \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: A-42' -d '{"model":"pine-writer"}'
+```
+
+- GET 只读。404 可能表示未提交、身份不符或确实不存在。不能仅据此释放积分。
+- POST close 与生成使用同一个数据库唯一键。若调用尚未登记则写入 cancelled，迟到的生成请求会收到 409。若已登记则只返回当前状态，不撤销执行，不消耗新预算，不调用上游。重复 close 返回当时的最新状态。路径 ID、幂等键与原请求号必须一致。
+- 返回 `{"id":"A-42","model":"pine-writer","state":"succeeded","usage":{"prompt_tokens":1500,"completion_tokens":700}}`。usage 仅在成功且用量已知时提供，不返回正文。已保存结果才能恢复交付流程。若未保存且结果不明，转人工核对。
+- running 等待后再查询。review 保留待核对。failed 或 cancelled 时按交付政策决定是否释放预留。任何非 200 结果都不能作为可退款的唯一依据。批量或流式场景还需核实部分交付。
+- 文本节点每分钟检查本节点超过 10 分钟仍为 running 的文本请求，每轮最多 200 条，转入 review 并保留成本预留。节点异常退出后仍需以原节点名重启。详见[成本核实](gateway-cost-boundary.md)。
+
 ## 异步任务与素材
 
 用应用 Key、当前会员和授权功能发起，以下每行使用不同请求号。别名、音色和规格由部署者配置。
@@ -69,6 +86,6 @@ curl -sS "$base/v1/chat/completions" "${headers[@]}" \
 | 404 / 410 | 检查任务归属、素材权限和时效 |
 | 409 id_conflict | 比较持久保存的原参数，不覆盖原请求 |
 | 429 busy、media_busy、key_concurrency | 限流并退避，同一逻辑请求保留原键。daily_budget、key_daily_tokens 需检查限额 |
-| 502 upstream_failed、503、断流、超时 | 上游是否执行仍待确认。先查明细或用原键原参重试，禁止换号盲投。若之前未登记，重试会执行新调用 |
+| 502 upstream_failed、503、断流、超时 | 上游是否执行仍待确认。先查询状态，放弃执行时使用 close。若仍希望执行，原键重试可能首次调用 |
 
-网关错误通常为 `{"error":"错误码"}`。原生代理可能透传供应商响应。文本没有通用的结果下载接口，`/v1/tasks` 只用于媒体。平台核账使用[会员统计](gateway-cost-boundary.md)。失败和取消也可能产生成本。业务端只按自己的产品规则决定是否计费。
+网关错误通常为 `{"error":"错误码"}`。原生代理可能透传供应商响应。文本核实接口不提供正文下载，`/v1/tasks` 只用于媒体。平台核账使用[会员统计](gateway-cost-boundary.md)。失败和取消也可能产生成本。业务端只按自己的产品规则决定是否计费。

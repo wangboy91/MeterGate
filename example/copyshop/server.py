@@ -2,12 +2,13 @@
 import json
 import os
 import threading
+import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from connect import KEYS, LOCAL, ORIGIN
-from flow import Flow, Review, new_run
+from flow import Flow, Review, Retryable, new_run
 
 HERE = Path(__file__).resolve().parent
 REPORT = LOCAL / "copyshop-last.json"
@@ -22,19 +23,40 @@ def publish(run):
     data = json.dumps(run, ensure_ascii=False).encode()
     with lock:
         tmp = REPORT.with_suffix(".tmp")
-        tmp.write_bytes(data)
+        with tmp.open("wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, REPORT)
         snapshot = data
 
 
 def perform(run):
-    try:
-        Flow(run, json.loads(KEYS.read_bytes()), publish, delay=.7).execute()
-    except Exception as exc:
-        traceback.print_exc()
-        run.update(phase="review", error=str(exc) if isinstance(exc, Review)
-                   else "流程中断。请按该会员及订单编号核对原始记录。")
+    # One active business run per demo. Keep the original payment ID,
+    # plan version and model checkpoints across process restarts.
+    if "model_steps" not in run:
+        run.update(phase="review", error="旧版流程缺少检查点，请按原订单核对。")
         publish(run)
+        return
+    for pause in (0, 1, 2, 4, 8, 16):
+        if pause:
+            time.sleep(pause)
+        try:
+            run.update(phase="running", events=[], orders=[], error="",
+                       account={"available": 0, "frozen": 0})
+            Flow(run, json.loads(KEYS.read_bytes()), publish, delay=.7 if not pause else 0).execute()
+            return
+        except (Retryable, OSError, json.JSONDecodeError) as exc:
+            run["error"] = f"正在用原编号恢复，{type(exc).__name__}"
+            publish(run)
+        except Exception as exc:
+            traceback.print_exc()
+            run.update(phase="review", error=str(exc) if isinstance(exc, Review)
+                       else "流程中断。请按该会员及订单编号核对原始记录。")
+            publish(run)
+            return
+    run.update(phase="review", error="自动核对已达上限。请按原编号核对，暂不重新生成。")
+    publish(run)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -73,7 +95,11 @@ class Handler(BaseHTTPRequestHandler):
             # Ignore double clicks and stale requests from another tab.
             if (previous["phase"] != "running" and
                 previous.get("id", "") == self.headers.get("If-Run", "")):
-                run = new_run()
+                if previous["phase"] == "review" and "model_steps" in previous:
+                    run = previous
+                    run["phase"] = "running"
+                else:
+                    run = new_run()
                 publish(run)
                 threading.Thread(target=perform, args=(run,), daemon=True).start()
             data = snapshot
@@ -83,6 +109,5 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     previous = json.loads(snapshot)
     if previous["phase"] == "running":
-        previous.update(phase="review", error="上次运行意外中断，请按订单编号核对。")
-        publish(previous)
+        threading.Thread(target=perform, args=(previous,), daemon=True).start()
     ThreadingHTTPServer(("127.0.0.1", 18182), Handler).serve_forever()

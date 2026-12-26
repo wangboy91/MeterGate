@@ -10,6 +10,10 @@ BRIEF = "请为松间咖啡的春季新品青柚冷萃写一条周末促销文�
 BUDGET = 60
 
 
+class Retryable(Exception):
+    """Retry from the same durable operation IDs."""
+
+
 class Review(Exception):
     """No final outcome was confirmed. Do not assume the model was rejected."""
 
@@ -19,7 +23,7 @@ def new_run():
     now = datetime.now(timezone.utc)
     return dict(id=code, member="M-"+code, app=APP, payment="PAY-"+code,
                 started=now.isoformat(), expires=(now+timedelta(days=7)).isoformat(),
-                phase="running", events=[], traces=[], brief=BRIEF,
+                phase="running", model_steps={}, events=[], traces=[], brief=BRIEF,
                 account={"available": 0, "frozen": 0}, orders=[])
 
 
@@ -28,7 +32,7 @@ class Flow:
         self.run, self.keys, self.publish = run, keys, publish
         self.http = Client()
         self.delay = delay
-        self.start = 0
+        self.start = len(run["traces"])
 
     def event(self, title, detail, kind, status="ok"):
         a = self.run["account"]
@@ -58,6 +62,8 @@ class Flow:
             headers=headers, body=body, response=data,
             ms=round((time.monotonic()-before)*1000)))
         if not is_model:
+            if code >= 500:
+                raise Retryable(f"{path} 暂时不可用")
             if code != 200:
                 raise Review(f"{path} 返回 {code} · {data.get('error', '需核实')}")
             if isinstance(data, dict) and "account" in data:
@@ -74,19 +80,39 @@ class Flow:
 
     def generate(self, order_id, prompt):
         payload = {"model": "pine-writer", "messages": [{"role": "user", "content": prompt}]}
-        def submit():
-            return self.request("/v1/chat/completions", payload, order_id, "gateway")
-
-        code, result = submit()
-        if code == 502 and result.get("error") == "upstream_failed":
-            # The gateway's identical request key returns the recorded state.
-            # A 502 alone cannot distinguish a rejection from an uncertain send.
-            code, result = submit()
-        if code == 200 and result.get("replay") and result.get("state") == "failed":
+        steps = self.run["model_steps"]
+        # Persist the intent BEFORE sending. After a crash the only allowed
+        # model operation is to inspect/fence, never another generation.
+        if order_id not in steps:
+            steps[order_id] = {"state": "submitting"}
+            self.publish(self.run)
+            code, result = self.request("/v1/chat/completions", payload, order_id, "gateway")
+            if code == 200 and not result.get("replay") and result.get("usage"):
+                steps[order_id] = {"state": "succeeded", "result": result}
+                self.publish(self.run)
+        step = steps[order_id]
+        if step["state"] == "succeeded":
+            return step["result"]
+        if step["state"] in ("failed", "cancelled"):
             return None
-        if code != 200 or result.get("replay") or not result.get("usage"):
-            raise Review(f"{order_id} 无法确认调用结果或用量，保留预留，需核对")
-        return result
+        # The same operation also returns existing status. A close which wins
+        # the race prevents a late POST from consuming the released hold.
+        code, info = self.request(f"/v1/requests/{order_id}/close",
+                                  {"model": payload["model"]}, order_id, "gateway")
+        if code >= 500 or code == 429:
+            raise Retryable("暂时无法核实请求状态")
+        if code != 200:
+            raise Review(f"{order_id} 核实失败，保留预留，请检查权限与编号")
+        state = info.get("state")
+        if state in ("failed", "cancelled"):
+            steps[order_id] = {"state": state}
+            self.publish(self.run)
+            return None
+        if state == "running":
+            raise Retryable(f"{order_id} 仍在执行")
+        if state == "succeeded":
+            raise Review(f"{order_id} 已执行但本地无可交付结果，保留预留，请核实交付")
+        raise Review(f"{order_id} 结果待核实，保留预留")
 
     def checkout(self, order_id, prompt, label):
         member = self.run["member"]
@@ -97,7 +123,8 @@ class Flow:
         self.event(label+" · 预留 "+str(held["amount"])+" 分", order_id, "points")
         result = self.generate(order_id, prompt)
         if result is None:
-            self.event("模型拒绝请求", "HTTP 502 · 原请求号复查为 failed，未再次生成",
+            state = self.run["model_steps"][order_id]["state"]
+            self.event("模型请求未完成", f"核实状态为 {state}，未再次生成",
                        "model", "rejected")
             cancelled = self.write("cancel", order_id+"-release", order_id=order_id,
                                    member=member, note="模型确定失败，释放原预留")
@@ -115,12 +142,13 @@ class Flow:
         self.run["usage"] = usage
         self.event("文案生成成功", f"输入 {usage['prompt_tokens']:,} · 输出 {usage['completion_tokens']:,} Token",
                    "model")
-        for metric, field in (("input", "prompt_tokens"), ("output", "completion_tokens")):
-            if usage[field] > 0:
-                ident = order_id+"-"+metric
-                self.write("item", ident, id=ident, order_id=order_id, member=member,
-                           metric=metric, quantity=usage[field])
-        settled = self.write("settle", order_id+"-settle", order_id=order_id, member=member)
+        items = [{"id": order_id+"-"+metric, "metric": metric, "quantity": usage[field]}
+                 for metric, field in (("input", "prompt_tokens"), ("output", "completion_tokens"))
+                 if usage[field] > 0]
+        if not items:
+            raise Review("用量为空，需核对")
+        settled = self.write("settle", order_id+"-settle", order_id=order_id,
+                             member=member, items=items)
         if settled["state"] != "settled":
             raise Review("订单未结算，检查用量与预算")
         detail = self.read("order", id=order_id)
@@ -145,8 +173,14 @@ class Flow:
         bonus = self.write("grant", gift, id=gift, member=member, currency="ink",
                            source="gift", amount=20, expires_at=r["expires"], note="首充赠送")
         self.event(f"首充赠送 {bonus['amount']} 分", "7 天有效 · 优先使用赠送积分", "points")
-        r["plan"] = next(p for p in self.read("plans") if p["code"] == "copy")
+        if "plan" not in r:
+            r["plan"] = next(p for p in self.read("plans") if p["code"] == "copy")
+            self.publish(r)
         self.checkout("A-"+r["id"], BRIEF, "第一单")
+        if r["orders"][0]["state"] == "cancelled":
+            r.update(phase="cancelled", error="第一单未生成，已取消预留。本次演示终止。")
+            self.publish(r)
+            return
         self.checkout("B-"+r["id"], "[simulate:reject]", "第二单")
         filters = {"member": member, "currency": "ink"}
         r["account"] = self.read("accounts", **filters)[0]

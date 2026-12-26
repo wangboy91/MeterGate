@@ -35,8 +35,8 @@
 | 3 | 积分 GET quote | 无 | plan=copy，quantities 为预计输入输出数量，记录 version | 120 / 0 |
 | 4 | 积分 open | A-hold | id=A, member=U1, plan=copy, version=报价版本, amount=60 | 60 / 60 |
 | 5 | 网关 POST /v1/chat/completions | A | X-External-User-Id=U1, X-Feature-Code=write, model=pine-writer | 60 / 60 |
-| 6 | 积分 item 两次 | A-in、A-out | order_id=A，id 各自唯一，metric=input 和 output，quantity 分别为 1500 和 700 | 60 / 60 |
-| 7 | 积分 settle | A-settle | order_id=A, member=U1，确认 state=settled | 77 / 0 |
+| 6 | 业务保存结果与用量 | 本地检查点 | input 和 output，quantity 分别为 1500 和 700，保存独立项目 ID | 60 / 60 |
+| 7 | 积分 settle | A-settle | order_id=A, member=U1, items 含两条用量，确认 state=settled | 77 / 0 |
 | 8 | 积分 open | B-hold | id=B，其余同第 4 步 | 17 / 60 |
 | 9 | 网关明确失败后积分 cancel | B-release | 网关请求号 B，核实 failed 且未交付，积分 order_id=B | 77 / 0 |
 
@@ -44,13 +44,13 @@
 
 ## 生产环境的中断与补偿
 
-业务订单建议保存 `app, member, order_id, plan_version, gateway_request_ids, state, result_ref, usage, next_retry_at`，另按操作保存请求参数、幂等键和回执。业务库在同一事务中写订单和待执行动作，后台取出动作发送，收到结果后再推进状态。示例没有实现持久补偿队列。每次重试有上限，超过时转人工并告警。
+业务订单建议保存 `app, member, order_id, plan_version, gateway_request_ids, state, result_ref, usage, next_retry_at`，另按操作保存请求参数、幂等键和回执。业务库在同一事务中写订单和待执行动作，后台取出动作发送，收到结果后再推进状态。松果示例使用本机文件保存最近一次流程的检查点，生产多实例须使用共享业务库和并发领取机制。每次重试有上限，超过时转人工并告警。
 
 | 现场 | 应当采取的动作 |
 | --- | --- |
 | 付款通知重复，赠送失败 | 按渠道与支付单去重。原键重放充值，单独补赠，禁止生成新充值批次 |
 | 报价变化或预留不足 | 先检查是否已建单。未成功才重新报价并确认新条件。预留成功后才能请求模型 |
-| 模型超时、502、SSE 中断 | 保留冻结和已交付片段。按相同凭证范围、会员、功能、请求体和请求号重试。若未建过记录可能首次执行，须保证业务仍希望执行。仅核对时用管理台查请求 |
+| 模型超时、502、SSE 中断 | 保留冻结和已交付片段。应用 Key 调用 GET /v1/requests/{id} 核实。放弃迟到生成时 POST /v1/requests/{id}/close，以返回的实际状态决定补偿。404 或 503 不直接退分 |
 | 网关 running 或 review | 等待或核对供应商任务与账单。禁止换号再次生成、盲目取消或推断免费 |
 | succeeded 但输出丢失或用量缺失 | 重放只给状态。查业务保存的输出，按交付规则人工核实。缺失用量不能当 0。网关补录不会自动改积分 |
 | 已确认失败且未交付 | open 或 pending 订单用 cancel。已结算用 refund，部分退回需明确金额。退款到原批次，不延长有效期。上游仍可能有成本 |

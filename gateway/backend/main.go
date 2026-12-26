@@ -40,6 +40,7 @@ func main() {
 	check(e)
 	defer guard.Release()
 	require(claimNode(ctx, guard, s.textNode), 500, "instance_running")
+	s.logQueue = make(chan logEntry, 1024)
 	handler := s.router()
 	s.recoverOwned(ctx)
 	if s.textNode == "" {
@@ -47,6 +48,8 @@ func main() {
 		go s.cleanupLogs()
 		go s.mediaWorker()
 	}
+	go s.flushLogs()
+	go s.monitorText()
 	go watchGuard(guard)
 	listen := os.Getenv("MG_LISTEN")
 	if listen == "" {

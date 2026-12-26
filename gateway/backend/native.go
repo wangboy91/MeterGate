@@ -126,7 +126,7 @@ func (r *request) nativeCall() any {
 		panic(problem{429, "media_busy"})
 	}
 	var replay gin.H
-	r.atomic(func(u *unit) {
+	r.start(func(u *unit) {
 		if replay = u.createRequest(alias, p.Kind); replay != nil {
 			return
 		}

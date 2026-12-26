@@ -270,3 +270,35 @@ func TestReplicaLedger(t *testing.T) {
 	assert(t, f.read("accounts?member=U1").([]any)[0].(M)["available"], 30)
 	assert(t, f.read("accounts?member=U2").([]any)[0].(M)["available"], 12)
 }
+
+func TestBatchSettlement(t *testing.T) {
+	f := setup(t)
+	f.call("", "/admin/apps/a/plans", "", M{"name": "copy", "id": "copy", "currency": "pts", "mode": "pre", "rates": M{"input": 10, "output": 40}, "required": []string{"input", "output"}}, 200)
+	f.write("grant", grant("pay", "purchase", 100))
+	f.write("open", M{"id": "o", "member": "U1", "amount": 60, "plan": "copy", "version": 1})
+	a := M{"id": "a", "metric": "input", "quantity": 1500}
+	b := M{"id": "b", "metric": "output", "quantity": 700}
+	for _, items := range [][]M{{a}, {a, a}, {a, {"id": "z", "metric": "output", "quantity": 9000}}} {
+		f.call(f.key, "/api/v1/settle", "settle", M{"order_id": "o", "items": items}, 409)
+		o := f.read("order?id=o").(M)
+		assert(t, o["state"], "open")
+		assert(t, len(o["items"].([]any)), 0)
+	}
+	payload := M{"order_id": "o", "items": []M{a, b}}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() { f.call(f.key, "/api/v1/settle", "settle", payload, 200) })
+	}
+	wg.Wait()
+	o := f.read("order?id=o").(M)
+	assert(t, o["state"], "settled")
+	assert(t, o["due"], 43)
+	assert(t, len(o["items"].([]any)), 2)
+	history := f.read("movements?member=U1").([]any)
+	assert(t, len(history), 3)
+	for i, action := range []string{"settle", "open", "grant"} {
+		assert(t, history[i].(M)["action"], action)
+	}
+	assert(t, f.read("accounts?member=U1").([]any)[0].(M)["available"], 57)
+	f.call(f.key, "/api/v1/settle", "settle", M{"order_id": "o"}, 409)
+}

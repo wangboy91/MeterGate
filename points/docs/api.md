@@ -40,6 +40,19 @@ post settle done-002 '{"order_id":"order-002"}'
 
 试算为 43 分。建单时传试算返回的 version，价格已改变时需重新试算。已建单会使用原价格和原扣减顺序。若方案指定了必填项目 required，每个项目至少登记一次才能结算。订单 allocations 中 original 表示从该批次最初划入的数量，amount 表示扣除释放和退款后仍占用或扣减的数量。用量由业务服务确认并上报，系统不会调用模型网关。
 
+## 一次登记用量并结算
+
+用量已完整时，建议在 `settle` 中携带 `items`。以下命令接续上面的 studio 方案，采用新订单号。按序执行，保留同一组参数和键用于重试。
+
+```sh
+post open hold-003 '{"id":"order-003","member":"M001","plan":"studio","version":1,"amount":60}'
+post settle finish-003 '{"order_id":"order-003","member":"M001","items":[{"id":"003-a","metric":"script_in","quantity":1500},{"id":"003-b","metric":"script_out","quantity":500},{"id":"003-c","metric":"image","quantity":2},{"id":"003-d","metric":"video","quantity":5}]}'
+```
+
+- `items` 仅适用于有效的按量方案和 open 订单。传入时为 1–60 条新增项目，按建单版本定价，与已登记用量共同向上取整一次。不要重复提交已用 `item` 登记过的明细。每条 ID 在应用内唯一。
+- 用量明细、余额、结算流水及回执同一事务提交。缺少必填项、重复 ID、数量非法或超预算时全部回滚。可先 increase 后重试原结算。只生成一笔 settle 流水，明细从 order 的 items 读取。
+- 响应丢失时，使用原幂等键和完全一致的项目、顺序重放。成功以 state=settled 为准。分阶段上报时原有单条接口继续有效，手动结算和 pending 重试不要传 items。
+
 ## 接口清单
 
 相对路径均位于 /api/v1。可下载 [OpenAPI](openapi.json)。所有密钥都有查询权限。

@@ -12,7 +12,7 @@
 ## 先看这三份说明
 
 1. [业务接入与验收](docs/integration.md)给出一次模型消费的完整调用顺序、编号规则、异常恢复和联调结果。
-2. [单机部署与扩容评审](docs/capacity.md)列出已实现的多节点能力、百万及千万注册用户的容量估算、瓶颈和验收条件。
+2. [单机部署与扩容评审](docs/capacity.md)列出已实现的多节点能力、百万及千万注册用户的容量估算、瓶颈和验收条件。参阅[本地压测基线](docs/local-benchmark.md)和[优化后对照](docs/benchmark-after.md)。
 3. [网关业务接口](gateway/docs/integration.md)与[积分业务接口](points/docs/api.md)可随各自项目独立交付。网关新库按顺序执行 `gateway/db/001.sql` 和 `gateway/db/002-text-nodes.sql`。
 
 默认在一台主机上运行两个独立服务和一套 PostgreSQL，各服务使用自己的库和账号。可仅部署其中一个服务。无需 Redis、消息队列或容器编排。下方脚本用于本地预览，正式部署请使用各项目的常规构建，排除模拟供应商和示例站。

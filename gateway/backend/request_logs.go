@@ -127,39 +127,89 @@ func preview(v any) string {
 	}
 	return string(b)
 }
+
+// Keep the queue bounded and enqueue only the already-redacted preview.
+// Never retain the gin context or credentials after the HTTP request ends.
+type logEntry struct {
+	app, id, alias, mode string
+	body                 any
+	expires              time.Time
+	final                bool
+}
+
 func (r *request) captureLog(alias string, response any, final bool) {
-	p := r.policy(alias)
-	if !final && p.Mode == "off" {
-		return
-	}
 	defer func() {
 		if recover() != nil {
 			log.Print("optional call log failed")
 		}
 	}()
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
+	p := r.policy(alias)
+	e := logEntry{app: r.app, id: r.id, alias: alias, mode: p.Mode, final: final}
 	if final {
-		var mode string
-		e := r.pool.QueryRow(ctx, "select mode from request_logs where app=$1 and id=$2 and expires>now()", r.app, r.id).Scan(&mode)
-		if e == pgx.ErrNoRows {
+		// A media poll has no caller. The stored policy still controls
+		// whether its redacted response can be written.
+		if r.caller.keyID != "" && p.Mode != "content" {
 			return
 		}
-		check(e)
-		var result any
-		if mode == "content" && response != nil {
-			result = preview(response)
+		if response != nil {
+			e.body = preview(response)
 		}
-		_, e = r.pool.Exec(ctx, "update request_logs set response_body=$3 where app=$1 and id=$2 and expires>now()", r.app, r.id, result)
-		check(e)
+	} else {
+		if p.Mode == "off" {
+			return
+		}
+		e.expires = time.Now().Add(time.Duration(p.Days) * 24 * time.Hour)
+		if p.Mode == "content" {
+			e.body = preview(r.body)
+		}
+	}
+	if r.logQueue == nil {
+		r.writeLogs([]logEntry{e})
 		return
 	}
-	var request any
-	if p.Mode == "content" {
-		request = preview(r.body)
+	select {
+	case r.logQueue <- e:
+	default:
+		log.Print("optional call log queue full")
 	}
-	_, e := r.pool.Exec(ctx, `insert into request_logs(app,id,alias,mode,request_body,expires) values($1,$2,$3,$4,$5,now()+$6*interval '1 day') on conflict do nothing`, r.app, r.id, alias, p.Mode, request, p.Days)
-	check(e)
+}
+
+func (s *Server) writeLogs(entries []logEntry) {
+	batch := &pgx.Batch{}
+	for _, e := range entries {
+		if e.final {
+			batch.Queue("update request_logs set response_body=$3 where app=$1 and id=$2 and mode='content' and expires>now()", e.app, e.id, e.body)
+		} else {
+			batch.Queue("insert into request_logs(app,id,alias,mode,request_body,expires) values($1,$2,$3,$4,$5,$6) on conflict do nothing", e.app, e.id, e.alias, e.mode, e.body, e.expires)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := s.pool.SendBatch(ctx, batch).Close(); err != nil {
+		log.Printf("optional call log batch failed (%d)", len(entries))
+	}
+}
+
+func (s *Server) flushLogs() {
+	entries := make([]logEntry, 0, 64)
+	for e := range s.logQueue {
+		entries = append(entries[:0], e)
+		timer := time.NewTimer(25 * time.Millisecond)
+	gather:
+		for len(entries) < cap(entries) {
+			select {
+			case next, ok := <-s.logQueue:
+				if !ok {
+					break gather
+				}
+				entries = append(entries, next)
+			case <-timer.C:
+				break gather
+			}
+		}
+		timer.Stop()
+		s.writeLogs(entries)
+	}
 }
 func (s *Server) cleanupLogs() {
 	ticker := time.NewTicker(time.Minute)
